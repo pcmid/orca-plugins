@@ -448,9 +448,15 @@ class RelayController {
         return {
           ok: false,
           code: 'pairing-invalid',
-          message: 'Pairing secret is invalid or expired'
+          message: 'This pairing link has already been used, expired, or was revoked'
         }
       }
+      // Single use: burn the link synchronously, before any await, so two devices racing with
+      // the same link cannot both pass. Only the device that wins this line gets paired.
+      this.lastShare = null
+      this.clearShareExpiryTimer()
+      void this.orca.storage.delete(STORAGE_SHARE_KEY).catch(() => undefined)
+
       if (existing) {
         existing.name = ctx.deviceName || existing.name
         existing.lastSeenAt = now
@@ -464,6 +470,12 @@ class RelayController {
       }
       await this.savePairedDevices().catch(() => undefined)
       this.broadcastState()
+      void this.orca.host
+        .call('notifications.show', {
+          title: 'Remote Relay',
+          body: `“${ctx.deviceName || 'A device'}” paired. The pairing link has been used up.`
+        })
+        .catch(() => undefined)
       return { ok: true, orcaPairingCode: (await this.freshOrcaOffer()) ?? share.orcaPairingCode }
     }
 
@@ -1083,6 +1095,12 @@ function isPairedDevice(value: unknown): value is PairedDeviceDto {
 }
 
 let activeController: RelayController | null = null
+
+/** Test hook: run the active worker's device authorizer exactly as a tunnel handshake would. */
+export function __authorizeForTest(ctx: AuthorizeDeviceContext): Promise<AuthorizeDeviceVerdict> {
+  if (!activeController) throw new Error('worker not active')
+  return (activeController as unknown as { authorizeDevice(c: AuthorizeDeviceContext): Promise<AuthorizeDeviceVerdict> }).authorizeDevice(ctx)
+}
 
 export function createWorkerActivation(deps: WorkerRuntimeDeps = {}) {
   return async function activateWithDeps(orca: OrcaWorkerApi): Promise<void> {

@@ -2,7 +2,7 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaCliAdapter } from './orca-runtime.ts'
 import type { RelayStateDto } from './protocol.ts'
 import { DEFAULT_SHARE_TTL_MS, encodeOrcaPairingCode, encodeRelayShareCode } from './share-code.ts'
-import { createWorkerActivation, deactivate } from './worker.ts'
+import { __authorizeForTest, createWorkerActivation, deactivate } from './worker.ts'
 
 afterEach(async () => {
   await deactivate()
@@ -148,5 +148,72 @@ test('worker generates 10-min share & launcher links, deletes/revokes them, and 
   assert.equal(afterRemove.tunnels.length, 0)
 
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a pairing link pairs exactly one device: concurrent and later attempts are refused', async () => {
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    settings: { relayUrl: 'wss://relay.example.com/ws', localPortRangeStart: 26768 }
+  })
+  const worker = await mountWorker(
+    {
+      default: createWorkerActivation({
+        cli: makeFakeCli(),
+        now: () => Date.now(),
+        autoConnectHost: false
+      }),
+      deactivate
+    },
+    { host }
+  )
+
+  await worker.request('relay.host.generateShare', {})
+  // The secret lives only on the host; read it the way a handshake does.
+  const pre = await __authorizeForTest({
+    phase: 'pre',
+    deviceId: 'probe',
+    devicePublicJwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' },
+    pairing: true
+  })
+  assert.equal(pre.ok, true)
+  const secret = (pre as { pairingSecret: string }).pairingSecret
+
+  const attempt = (deviceId: string) =>
+    __authorizeForTest({
+      phase: 'final',
+      deviceId,
+      devicePublicJwk: { kty: 'EC', crv: 'P-256', x: deviceId, y: deviceId },
+      deviceName: deviceId,
+      pairing: true,
+      pairingSecret: secret,
+      wantOrcaOffer: false
+    })
+
+  // Two devices race with the same link.
+  const [a, b] = await Promise.all([attempt('phone-a'), attempt('phone-b')])
+  assert.equal([a, b].filter((v) => v.ok).length, 1, 'exactly one device may pair')
+  const loser = (a.ok ? b : a) as { ok: false; code?: string }
+  assert.equal(loser.code, 'pairing-invalid')
+
+  // A later device with the same link is refused too, and the link is gone from the panel.
+  const later = await attempt('phone-c')
+  assert.equal(later.ok, false)
+  const state = (await worker.request('relay.state')) as RelayStateDto
+  assert.equal(state.host.shareCode, null)
+  assert.equal(state.host.pairedDevices.length, 1)
+
+  // The paired device keeps working without the link.
+  const winner = a.ok ? 'phone-a' : 'phone-b'
+  const reconnect = await __authorizeForTest({
+    phase: 'final',
+    deviceId: winner,
+    devicePublicJwk: { kty: 'EC', crv: 'P-256', x: winner, y: winner },
+    deviceName: winner,
+    pairing: false,
+    pairingSecret: null,
+    wantOrcaOffer: false
+  })
+  assert.equal(reconnect.ok, true)
   await worker.deactivate()
 })
