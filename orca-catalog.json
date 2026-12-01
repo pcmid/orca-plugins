@@ -20,6 +20,42 @@
       ],
       "releases": [
         {
+          "version": "0.2.0",
+          "commit": "53a1dc51a93a8301efc2e28c3db8e20235a1b5f0",
+          "contentHash": "d4707c7f19a1bdcbc79299e395a16ca3b7da2148f7f371989cdc28c6d2dc6b61",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.248",
+          "name": "Remote Relay",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Remote Relay"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Show Status"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Toggle Host Sharing"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Generate Share Code"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Relay"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "secrets:own",
+            "settings:own",
+            "notifications:show"
+          ]
+        },
+        {
           "version": "0.1.0",
           "commit": "f76b41fe7d283ea7a9ba8103ef5cf239ed06f4f8",
           "contentHash": "f2dee3fefa17750638ae7120257b9fde8500e9d32fab35930c3487c5220f713a",
