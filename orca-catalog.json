@@ -1,0 +1,61 @@
+{
+  "catalogVersion": 2,
+  "name": "pcmid Orca Plugins",
+  "owner": "pcmid",
+  "plugins": [
+    {
+      "id": "pcmid.remote-relay",
+      "ownerId": 25559561,
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/pcmid/orca-plugins.git",
+        "ref": "main",
+        "path": "plugins/remote-relay"
+      },
+      "description": "Connect one Orca instance to another through an OpenChamber-compatible private WebSocket relay without opening ports.",
+      "categories": [
+        "remote",
+        "networking",
+        "relay"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "f76b41fe7d283ea7a9ba8103ef5cf239ed06f4f8",
+          "contentHash": "f2dee3fefa17750638ae7120257b9fde8500e9d32fab35930c3487c5220f713a",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.248",
+          "name": "Remote Relay",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Remote Relay"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Show Status"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Toggle Host Sharing"
+            },
+            {
+              "kind": "commands",
+              "name": "Remote Relay: Generate Share Code"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Relay: Off"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "secrets:own",
+            "settings:own",
+            "notifications:show"
+          ]
+        }
+      ]
+    }
+  ]
+}
