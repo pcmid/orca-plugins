@@ -1,0 +1,105 @@
+{
+  "manifestVersion": 2,
+  "id": "remote-relay",
+  "name": "Remote Relay",
+  "version": "0.1.0",
+  "description": "Connect one Orca instance to another through an OpenChamber-compatible private WebSocket relay without opening ports.",
+  "author": {
+    "name": "pcmid",
+    "url": "https://github.com/pcmid"
+  },
+  "repository": "https://github.com/pcmid/orca-plugins",
+  "homepage": "https://github.com/pcmid/orca-plugins/tree/main/plugins/remote-relay",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "remote-relay",
+        "title": "Remote Relay",
+        "icon": "globe",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "relay-status",
+        "text": "Relay: Off",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "Remote Relay — click to show status",
+        "command": "relay.status"
+      }
+    ],
+    "commands": [
+      {
+        "id": "relay.status",
+        "title": "Remote Relay: Show Status",
+        "when": "global"
+      },
+      {
+        "id": "relay.host.toggle",
+        "title": "Remote Relay: Toggle Host Sharing",
+        "when": "global"
+      },
+      {
+        "id": "relay.host.shareCode",
+        "title": "Remote Relay: Generate Share Code",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "relayUrl",
+        "title": "Relay WebSocket URL",
+        "description": "OpenChamber-compatible relay WebSocket endpoint (e.g. wss://relay.example.com/ws). Self-hosting openchamber-relay is recommended.",
+        "type": "string",
+        "default": "",
+        "placeholder": "wss://relay.example.com/ws"
+      },
+      {
+        "key": "autoStartHost",
+        "title": "Auto-start Host Sharing",
+        "description": "Automatically reconnect this Orca host to the relay when Orca launches.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoStartTunnels",
+        "title": "Auto-start Client Tunnels",
+        "description": "Automatically start saved local proxy tunnels for remote Orca servers on startup.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "localPortRangeStart",
+        "title": "Local Proxy Base Port",
+        "description": "First localhost port allocated for client-side remote Orca proxies.",
+        "type": "integer",
+        "default": 16768,
+        "minimum": 1024,
+        "maximum": 65000
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
