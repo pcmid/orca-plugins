@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "remote-relay",
   "name": "Remote Relay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connect one Orca instance to another through an OpenChamber-compatible private WebSocket relay without opening ports.",
   "author": {
     "name": "pcmid",
@@ -23,14 +23,14 @@
         "id": "remote-relay",
         "title": "Remote Relay",
         "icon": "globe",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html"
       }
     ],
     "statusBarItems": [
       {
         "id": "relay-status",
-        "text": "Relay: Off",
+        "text": "Relay",
         "icon": "globe",
         "tone": "neutral",
         "tooltip": "Remote Relay — click to show status",

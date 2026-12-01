@@ -1,4 +1,6 @@
 // Share-code codec and native Orca pairing code endpoint rewriter.
+// Compact v1 format encodes only `{ v: 1, r, s, p, e, n? }` (~220 chars for crisp QR scanning);
+// the Orca pairing token is delivered privately inside the Layer-2 E2EE handshake.
 
 import {
   ID_PATTERN,
@@ -8,6 +10,7 @@ import {
 } from './relay-protocol.ts'
 
 export const RELAY_SHARE_SCHEME = 'orca-relay://connect?code='
+export const DEFAULT_SHARE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 
 export type OrcaPairingOffer = {
   v: number
@@ -24,7 +27,9 @@ export type RelaySharePayload = {
   relayUrl: string
   serverId: string
   hostName?: string
-  orcaPairingCode: string
+  pairingSecret: string
+  orcaPairingCode?: string
+  expiresAt: number
 }
 
 const MAX_CODE_LEN = 132_096
@@ -102,30 +107,83 @@ export function encodeOrcaPairingCode(offer: OrcaPairingOffer): string {
 export function rewriteOrcaPairingEndpoint(orcaPairingCode: string, localEndpoint: string): string {
   const offer = decodeOrcaPairingCode(orcaPairingCode)
   const rewritten: OrcaPairingOffer = { ...offer, endpoint: localEndpoint }
-  // Remove mobile-only relay field if ever present, as runtime scope rejects it.
   delete rewritten.relay
   return encodeOrcaPairingCode(rewritten)
 }
 
-export function encodeRelayShareCode(payload: RelaySharePayload): string {
+export function normalizeLauncherUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid launcher URL: ${raw}`)
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('Launcher URL must use https:// (or http:// for local testing)')
+  }
+  if (!url.hostname) {
+    throw new Error('Launcher URL must include a hostname')
+  }
+  url.search = ''
+  url.hash = ''
+  if (!url.pathname.endsWith('/') && !url.pathname.endsWith('.html')) {
+    url.pathname = `${url.pathname}/`
+  }
+  return url.toString()
+}
+
+export type EncodeRelayShareInput = Omit<RelaySharePayload, 'expiresAt'> & {
+  expiresAt?: number
+  nowMs?: number
+  ttlMs?: number
+  launcherUrl?: string
+}
+
+export function encodeRelayShareCode(payload: EncodeRelayShareInput): string {
   const relayUrl = normalizeRelayWsUrl(payload.relayUrl)
   if (!ID_PATTERN.test(payload.serverId)) {
     throw new Error('Invalid relay serverId')
   }
-  // Validate embedded Orca pairing code up front.
-  decodeOrcaPairingCode(payload.orcaPairingCode)
-
-  const normalized: RelaySharePayload = {
-    v: 1,
-    relayUrl,
-    serverId: payload.serverId,
-    ...(payload.hostName ? { hostName: payload.hostName.trim().slice(0, 64) } : {}),
-    orcaPairingCode: payload.orcaPairingCode.trim()
+  if (typeof payload.pairingSecret !== 'string' || payload.pairingSecret.length < 8) {
+    throw new Error('Invalid pairingSecret')
   }
-  return `${RELAY_SHARE_SCHEME}${textToBase64Url(JSON.stringify(normalized))}`
+  if (payload.orcaPairingCode) {
+    decodeOrcaPairingCode(payload.orcaPairingCode)
+  }
+
+  const now = payload.nowMs ?? Date.now()
+  const ttl = payload.ttlMs ?? DEFAULT_SHARE_TTL_MS
+  const expiresAt = payload.expiresAt ?? now + ttl
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+    throw new Error('Invalid share code expiration timestamp')
+  }
+
+  // Compact wire keys keep QR codes low-density and fast to scan.
+  const compact: Record<string, unknown> = {
+    v: 1,
+    r: relayUrl,
+    s: payload.serverId,
+    p: payload.pairingSecret,
+    e: Math.floor(expiresAt)
+  }
+  if (payload.hostName?.trim()) {
+    compact.n = payload.hostName.trim().slice(0, 64)
+  }
+
+  const encoded = textToBase64Url(JSON.stringify(compact))
+  const launcher = payload.launcherUrl?.trim() ? normalizeLauncherUrl(payload.launcherUrl) : ''
+  if (launcher) {
+    return `${launcher}#pair=${encoded}`
+  }
+  return `${RELAY_SHARE_SCHEME}${encoded}`
 }
 
-export function decodeRelayShareCode(input: string): RelaySharePayload {
+export function decodeRelayShareCode(
+  input: string,
+  options: { nowMs?: number } = {}
+): RelaySharePayload {
   const trimmed = input.trim()
   if (!trimmed || trimmed.length > MAX_CODE_LEN * 2) {
     throw new Error('Invalid relay share code: empty or too large')
@@ -134,16 +192,27 @@ export function decodeRelayShareCode(input: string): RelaySharePayload {
   let jsonText: string
   if (trimmed.startsWith('{')) {
     jsonText = trimmed
-  } else if (trimmed.toLowerCase().startsWith('orca-relay://')) {
+  } else if (
+    trimmed.toLowerCase().startsWith('orca-relay://') ||
+    trimmed.toLowerCase().startsWith('https://') ||
+    trimmed.toLowerCase().startsWith('http://')
+  ) {
     let url: URL
     try {
       url = new URL(trimmed)
     } catch {
       throw new Error('Invalid relay share URL')
     }
-    const code = url.searchParams.get('code') ?? url.hash.slice(1)
+    const hashRaw = url.hash.replace(/^#/, '')
+    const hashParams = new URLSearchParams(hashRaw)
+    const code =
+      hashParams.get('pair') ??
+      hashParams.get('code') ??
+      url.searchParams.get('code') ??
+      url.searchParams.get('pair') ??
+      (hashRaw && !hashRaw.includes('=') ? hashRaw : null)
     if (!code) {
-      throw new Error('Invalid relay share URL: missing code parameter')
+      throw new Error('Invalid relay share URL: missing pairing payload')
     }
     try {
       jsonText = base64UrlToText(code)
@@ -154,7 +223,7 @@ export function decodeRelayShareCode(input: string): RelaySharePayload {
     try {
       jsonText = base64UrlToText(trimmed)
     } catch {
-      throw new Error('Invalid relay share code: expected orca-relay://connect?code=...')
+      throw new Error('Invalid relay share code: expected orca-relay:// or launcher link')
     }
   }
 
@@ -173,27 +242,46 @@ export function decodeRelayShareCode(input: string): RelaySharePayload {
   if (record.v !== 1) {
     throw new Error(`Unsupported relay share code version: ${String(record.v)}`)
   }
-  if (typeof record.relayUrl !== 'string') {
+
+  const rawRelay = typeof record.r === 'string' ? record.r : record.relayUrl
+  const rawServerId = typeof record.s === 'string' ? record.s : record.serverId
+  const rawSecret = typeof record.p === 'string' ? record.p : record.pairingSecret
+  const rawExpires = typeof record.e === 'number' ? record.e : record.expiresAt
+  const rawHostName = typeof record.n === 'string' ? record.n : record.hostName
+  const rawOrcaCode = typeof record.orcaPairingCode === 'string' ? record.orcaPairingCode : undefined
+
+  if (typeof rawRelay !== 'string') {
     throw new Error('Invalid relay share code: missing relayUrl')
   }
-  if (typeof record.serverId !== 'string' || !ID_PATTERN.test(record.serverId)) {
+  if (typeof rawServerId !== 'string' || !ID_PATTERN.test(rawServerId)) {
     throw new Error('Invalid relay share code: invalid serverId')
   }
-  if (typeof record.orcaPairingCode !== 'string') {
-    throw new Error('Invalid relay share code: missing orcaPairingCode')
+  if (typeof rawSecret !== 'string' || rawSecret.length < 8) {
+    throw new Error('Invalid relay share code: missing pairingSecret')
+  }
+  if (typeof rawExpires !== 'number' || !Number.isFinite(rawExpires)) {
+    throw new Error('Invalid relay share code: missing expiresAt')
   }
 
-  const relayUrl = normalizeRelayWsUrl(record.relayUrl)
-  // Validate embedded Orca pairing code as well.
-  decodeOrcaPairingCode(record.orcaPairingCode)
+  const now = options.nowMs ?? Date.now()
+  if (now > rawExpires) {
+    throw new Error('Relay share code has expired — generate a new one on the remote Orca')
+  }
+
+  const relayUrl = normalizeRelayWsUrl(rawRelay)
+  if (rawOrcaCode) {
+    decodeOrcaPairingCode(rawOrcaCode)
+  }
 
   return {
     v: 1,
     relayUrl,
-    serverId: record.serverId,
-    ...(typeof record.hostName === 'string' && record.hostName.trim()
-      ? { hostName: record.hostName.trim().slice(0, 64) }
+    serverId: rawServerId,
+    ...(typeof rawHostName === 'string' && rawHostName.trim()
+      ? { hostName: rawHostName.trim().slice(0, 64) }
       : {}),
-    orcaPairingCode: record.orcaPairingCode.trim()
+    pairingSecret: rawSecret,
+    ...(rawOrcaCode ? { orcaPairingCode: rawOrcaCode.trim() } : {}),
+    expiresAt: Math.floor(rawExpires)
   }
 }

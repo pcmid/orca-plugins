@@ -136,4 +136,14 @@ declare module 'node:child_process' {
     options: ExecFileOptions,
     callback: (error: (Error & { code?: number | string }) | null, stdout: string, stderr: string) => void
   ): void
+  export interface ChildProcess {
+    readonly stdin: { end(chunk?: string): void } | null
+    once(event: 'error', listener: (err: Error) => void): this
+    once(event: 'close', listener: (code: number | null) => void): this
+  }
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options?: { stdio?: unknown }
+  ): ChildProcess
 }

@@ -1,14 +1,30 @@
 // Remote Relay worker — runs in a dedicated Node.js process kept warm via statusBarItems.
-// Bridges Orca-to-Orca WebSocket traffic over an OpenChamber-compatible private relay.
+// Bridges Orca-to-Orca and Phone-Browser-to-Orca traffic over an OpenChamber-compatible relay.
 
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  generateIdentity,
+  importIdentity,
+  randomToken,
+  serializeIdentity,
+  type AuthorizeDeviceContext,
+  type AuthorizeDeviceVerdict,
+  type CryptoIdentity,
+  type StoredIdentity
+} from '../launcher/tunnel.js'
 import {
   createDefaultOrcaCliAdapter,
   pickAvailableLocalPort,
   type OrcaCliAdapter
 } from './orca-runtime.ts'
-import type { HostStatusDto, RelayStateDto, TunnelStatusDto } from './protocol.ts'
+import type {
+  HostStatusDto,
+  PairedDeviceDto,
+  RelayStateDto,
+  TunnelStatusDto
+} from './protocol.ts'
 import {
   RelayClientTunnel,
   RelayHostBridge,
@@ -24,15 +40,21 @@ import {
   type StoredHostIdentity
 } from './relay-protocol.ts'
 import {
+  DEFAULT_SHARE_TTL_MS,
   decodeRelayShareCode,
   encodeRelayShareCode,
+  normalizeLauncherUrl,
   rewriteOrcaPairingEndpoint
 } from './share-code.ts'
 
-const SECRET_IDENTITY_KEY = 'host-identity-v1'
-const STORAGE_IDENTITY_FALLBACK_KEY = 'host-identity-fallback-v1'
+const SECRET_HOST_IDENTITY_KEY = 'host-identity-v1'
+const STORAGE_HOST_IDENTITY_FALLBACK_KEY = 'host-identity-fallback-v1'
+const SECRET_DEVICE_IDENTITY_KEY = 'device-identity-v1'
+const STORAGE_DEVICE_IDENTITY_FALLBACK_KEY = 'device-identity-fallback-v1'
 const STORAGE_TUNNELS_KEY = 'client-tunnels-v1'
-const STORAGE_SHARE_KEY = 'host-last-share-v1'
+const STORAGE_SHARE_KEY = 'host-last-share-v2'
+const STORAGE_PAIRED_DEVICES_KEY = 'host-paired-devices-v1'
+const STORAGE_LAUNCHER_URL_KEY = 'launcher-url-v1'
 const STATUS_BAR_ID = 'relay-status'
 
 type PersistedTunnel = {
@@ -42,83 +64,98 @@ type PersistedTunnel = {
   serverId: string
   localPort: number
   environmentName: string
-  autoStart: boolean
   createdAt: number
 }
 
 type PersistedShare = {
   shareCode: string
+  pairingSecret: string
+  orcaPairingCode: string
   createdAt: number
+  expiresAt: number
   serverId: string
   relayUrl: string
+  launcherUrl: string
 }
 
 type PluginSettingsValues = {
   relayUrl: string
-  autoStartHost: boolean
-  autoStartTunnels: boolean
+  launcherUrl: string
   localPortRangeStart: number
 }
 
 export type WorkerRuntimeDeps = {
   cli?: OrcaCliAdapter
   healthCheck?: typeof checkRelayHealth
+  now?: () => number
+  autoConnectHost?: boolean
+  performInitialPairHandshake?: boolean | ((pairingSecret: string) => Promise<string | null>)
 }
 
 class RelayController {
   private readonly orca: OrcaWorkerApi
   private readonly cli: OrcaCliAdapter
   private readonly healthCheck: typeof checkRelayHealth
+  private readonly now: () => number
+  private readonly autoConnectHost: boolean
+  private readonly performInitialPairHandshake:
+    | boolean
+    | ((pairingSecret: string) => Promise<string | null>)
 
   private settings: PluginSettingsValues = {
     relayUrl: '',
-    autoStartHost: false,
-    autoStartTunnels: true,
+    launcherUrl: '',
     localPortRangeStart: 16768
   }
 
-  private identity: HostIdentity | null = null
+  private hostIdentity: HostIdentity | null = null
+  private deviceIdentity: CryptoIdentity | null = null
   private hostBridge: RelayHostBridge | null = null
   private hostLastError: string | null = null
   private lastShare: PersistedShare | null = null
+  private shareExpiryTimer: ReturnType<typeof setTimeout> | null = null
+  private pairedDevices: PairedDeviceDto[] = []
 
   private persistedTunnels: PersistedTunnel[] = []
   private liveTunnels = new Map<string, RelayClientTunnel>()
   private disposed = false
+  private rate = { up: 0, down: 0, lastUp: 0, lastDown: 0, lastAt: 0 }
+  private rateTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}) {
     this.orca = orca
     this.cli = deps.cli ?? createDefaultOrcaCliAdapter()
     this.healthCheck = deps.healthCheck ?? checkRelayHealth
+    this.now = deps.now ?? (() => Date.now())
+    this.autoConnectHost = deps.autoConnectHost ?? true
+    this.performInitialPairHandshake = deps.performInitialPairHandshake ?? true
   }
 
   async init(): Promise<void> {
     await this.loadSettings()
     await this.loadPersistedState()
-    await this.loadExistingIdentity()
+    await this.loadExistingHostIdentity()
+    await this.loadExistingDeviceIdentity()
 
     this.registerHandlers()
     this.registerCommands()
 
     this.orca.settings.onDidChange(() => {
-      void this.loadSettings().then(() => this.broadcastState())
+      void this.syncFromSettingsChange()
     })
 
-    // Auto-start saved client tunnels if enabled.
-    if (this.settings.autoStartTunnels && this.persistedTunnels.length > 0) {
-      for (const record of this.persistedTunnels) {
-        if (!record.autoStart) continue
-        await this.startTunnelInternal(record).catch((err) => {
-          this.orca.log(
-            `Auto-start tunnel "${record.name}" failed: ${err instanceof Error ? err.message : String(err)}`
-          )
-        })
-      }
+    // Always auto-start saved client tunnels on startup.
+    for (const record of this.persistedTunnels) {
+      await this.startTunnelInternal(record).catch((err) => {
+        this.orca.log(
+          `Auto-start tunnel "${record.name}" failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      })
     }
 
-    // Auto-start host sharing if configured and a relay URL is set.
-    if (this.settings.autoStartHost && this.settings.relayUrl) {
-      await this.startHost().catch((err) => {
+    // Whenever a Relay URL is configured, host sharing starts automatically.
+    if (this.autoConnectHost && this.settings.relayUrl) {
+      await this.startHost(this.settings.relayUrl).catch((err) => {
         this.orca.log(
           `Auto-start host failed: ${err instanceof Error ? err.message : String(err)}`
         )
@@ -126,10 +163,37 @@ class RelayController {
     }
 
     this.broadcastState()
+    this.startRateSampler()
+  }
+
+  /**
+   * Samples host traffic once a second. Pushes to panels only while the rate changes, so an idle
+   * relay costs nothing. "Up" is what this Orca sends to remote devices.
+   */
+  private startRateSampler(): void {
+    this.rateTimer = setInterval(() => {
+      const snap = this.hostBridge?.snapshot()
+      const sent = snap?.bytesDown ?? 0
+      const received = snap?.bytesUp ?? 0
+      const now = this.now()
+      const r = this.rate
+      const dt = (now - r.lastAt) / 1000
+      let up = 0
+      let down = 0
+      if (r.lastAt > 0 && dt > 0 && sent >= r.lastUp && received >= r.lastDown) {
+        up = Math.round((sent - r.lastUp) / dt)
+        down = Math.round((received - r.lastDown) / dt)
+      }
+      const changed = up !== r.up || down !== r.down
+      this.rate = { up, down, lastUp: sent, lastDown: received, lastAt: now }
+      if (changed) this.broadcastState()
+    }, 1000)
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.clearShareExpiryTimer()
+    if (this.rateTimer !== null) clearInterval(this.rateTimer)
     if (this.hostBridge) {
       const bridge = this.hostBridge
       this.hostBridge = null
@@ -140,24 +204,49 @@ class RelayController {
     await Promise.all(tunnels.map((t) => t.stop().catch(() => undefined)))
   }
 
+  private async syncFromSettingsChange(): Promise<void> {
+    const prevUrl = this.settings.relayUrl
+    await this.loadSettings()
+    if (this.settings.relayUrl !== prevUrl) {
+      if (this.settings.relayUrl && this.autoConnectHost) {
+        await this.startHost(this.settings.relayUrl).catch(() => undefined)
+      } else if (!this.settings.relayUrl) {
+        await this.stopHost()
+      }
+    }
+    this.broadcastState()
+  }
+
   private async loadSettings(): Promise<void> {
+    let relayUrl = ''
+    let localPortRangeStart = 16768
     try {
       const raw = await this.orca.settings.get()
-      this.settings = {
-        relayUrl: typeof raw.relayUrl === 'string' ? raw.relayUrl.trim() : '',
-        autoStartHost: raw.autoStartHost === true,
-        autoStartTunnels: raw.autoStartTunnels !== false,
-        localPortRangeStart:
-          typeof raw.localPortRangeStart === 'number' &&
-          Number.isInteger(raw.localPortRangeStart) &&
-          raw.localPortRangeStart >= 1024 &&
-          raw.localPortRangeStart <= 65000
-            ? raw.localPortRangeStart
-            : 16768
+      const rawUrl = typeof raw.relayUrl === 'string' ? raw.relayUrl.trim() : ''
+      relayUrl = rawUrl ? this.safeNormalizeUrl(rawUrl) : ''
+      if (
+        typeof raw.localPortRangeStart === 'number' &&
+        Number.isInteger(raw.localPortRangeStart) &&
+        raw.localPortRangeStart >= 1024 &&
+        raw.localPortRangeStart <= 65000
+      ) {
+        localPortRangeStart = raw.localPortRangeStart
       }
     } catch {
       // Keep defaults if settings capability isn't available in a partial mock.
     }
+
+    let launcherUrl = this.settings.launcherUrl
+    try {
+      const storedLauncher = await this.orca.storage.get(STORAGE_LAUNCHER_URL_KEY)
+      if (typeof storedLauncher === 'string') {
+        launcherUrl = storedLauncher.trim()
+      }
+    } catch {
+      // ignore
+    }
+
+    this.settings = { relayUrl, launcherUrl, localPortRangeStart }
   }
 
   private async loadPersistedState(): Promise<void> {
@@ -171,87 +260,238 @@ class RelayController {
     }
 
     try {
+      const storedDevices = await this.orca.storage.get(STORAGE_PAIRED_DEVICES_KEY)
+      if (Array.isArray(storedDevices)) {
+        this.pairedDevices = storedDevices.filter(isPairedDevice)
+      }
+    } catch {
+      this.pairedDevices = []
+    }
+
+    try {
       const storedShare = await this.orca.storage.get(STORAGE_SHARE_KEY)
-      if (isPersistedShare(storedShare)) {
+      if (isPersistedShare(storedShare) && storedShare.expiresAt > this.now()) {
         this.lastShare = storedShare
+        this.scheduleShareExpiry()
+      } else if (storedShare !== null) {
+        this.lastShare = null
+        await this.orca.storage.delete(STORAGE_SHARE_KEY).catch(() => undefined)
       }
     } catch {
       this.lastShare = null
     }
   }
 
+  private clearShareExpiryTimer(): void {
+    if (this.shareExpiryTimer !== null) {
+      clearTimeout(this.shareExpiryTimer)
+      this.shareExpiryTimer = null
+    }
+  }
+
+  private scheduleShareExpiry(): void {
+    this.clearShareExpiryTimer()
+    if (!this.lastShare) return
+    const remainingMs = this.lastShare.expiresAt - this.now()
+    if (remainingMs <= 0) {
+      void this.expireCurrentShare()
+      return
+    }
+    this.shareExpiryTimer = setTimeout(() => {
+      this.shareExpiryTimer = null
+      void this.expireCurrentShare()
+    }, Math.min(remainingMs, 2_147_483_647))
+  }
+
+  private async expireCurrentShare(): Promise<void> {
+    if (!this.lastShare || this.disposed) return
+    this.lastShare = null
+    this.clearShareExpiryTimer()
+    await this.orca.storage.delete(STORAGE_SHARE_KEY).catch(() => undefined)
+    await this.cli.createPairingOffer({ rotate: true, grantDesktopControl: true }).catch(() => undefined)
+    this.broadcastState()
+  }
+
   private async savePersistedTunnels(): Promise<void> {
     await this.orca.storage.set(STORAGE_TUNNELS_KEY, this.persistedTunnels)
   }
 
-  private async loadExistingIdentity(): Promise<HostIdentity | null> {
-    if (this.identity) return this.identity
-    let rawJson: string | null = null
-    try {
-      rawJson = await this.orca.secrets.get(SECRET_IDENTITY_KEY)
-    } catch {
-      rawJson = null
-    }
-    if (!rawJson) {
-      try {
-        const fallback = await this.orca.storage.get(STORAGE_IDENTITY_FALLBACK_KEY)
-        if (typeof fallback === 'string') rawJson = fallback
-      } catch {
-        rawJson = null
-      }
-    }
+  private async savePairedDevices(): Promise<void> {
+    await this.orca.storage.set(STORAGE_PAIRED_DEVICES_KEY, this.pairedDevices)
+  }
+
+  private async loadExistingHostIdentity(): Promise<HostIdentity | null> {
+    if (this.hostIdentity) return this.hostIdentity
+    const rawJson = await this.readSecretOrFallback(
+      SECRET_HOST_IDENTITY_KEY,
+      STORAGE_HOST_IDENTITY_FALLBACK_KEY
+    )
     if (!rawJson) return null
     try {
-      const parsed = JSON.parse(rawJson) as StoredHostIdentity
-      this.identity = await importHostIdentity(parsed)
-      return this.identity
+      this.hostIdentity = await importHostIdentity(JSON.parse(rawJson) as StoredHostIdentity)
+      return this.hostIdentity
     } catch {
       return null
     }
   }
 
-  private async ensureIdentity(): Promise<HostIdentity> {
-    const existing = await this.loadExistingIdentity()
+  private async ensureHostIdentity(): Promise<HostIdentity> {
+    const existing = await this.loadExistingHostIdentity()
     if (existing) return existing
     const created = await generateHostIdentity()
-    await this.persistIdentity(created)
-    this.identity = created
+    await this.writeSecretOrFallback(
+      SECRET_HOST_IDENTITY_KEY,
+      STORAGE_HOST_IDENTITY_FALLBACK_KEY,
+      JSON.stringify(serializeHostIdentity(created))
+    )
+    this.hostIdentity = created
     return created
   }
 
-  private async persistIdentity(identity: HostIdentity): Promise<void> {
-    const serialized = JSON.stringify(serializeHostIdentity(identity))
+  private async loadExistingDeviceIdentity(): Promise<CryptoIdentity | null> {
+    if (this.deviceIdentity) return this.deviceIdentity
+    const rawJson = await this.readSecretOrFallback(
+      SECRET_DEVICE_IDENTITY_KEY,
+      STORAGE_DEVICE_IDENTITY_FALLBACK_KEY
+    )
+    if (!rawJson) return null
     try {
-      await this.orca.secrets.set(SECRET_IDENTITY_KEY, serialized)
-      await this.orca.storage.delete(STORAGE_IDENTITY_FALLBACK_KEY).catch(() => undefined)
-      return
+      this.deviceIdentity = await importIdentity(JSON.parse(rawJson) as StoredIdentity)
+      return this.deviceIdentity
     } catch {
-      // Fall back to plugin storage when OS keyring is unavailable (e.g. headless Linux).
-      this.orca.log('OS keyring unavailable for secrets:own; storing relay identity in plugin storage')
-      await this.orca.storage.set(STORAGE_IDENTITY_FALLBACK_KEY, serialized)
+      return null
     }
   }
 
-  private async resetIdentity(): Promise<RelayStateDto> {
-    if (this.hostBridge) {
-      await this.stopHost()
+  private async ensureDeviceIdentity(): Promise<CryptoIdentity> {
+    const existing = await this.loadExistingDeviceIdentity()
+    if (existing) return existing
+    const created = await generateIdentity()
+    await this.writeSecretOrFallback(
+      SECRET_DEVICE_IDENTITY_KEY,
+      STORAGE_DEVICE_IDENTITY_FALLBACK_KEY,
+      JSON.stringify(serializeIdentity(created))
+    )
+    this.deviceIdentity = created
+    return created
+  }
+
+  private async readSecretOrFallback(secretKey: string, fallbackKey: string): Promise<string | null> {
+    try {
+      const val = await this.orca.secrets.get(secretKey)
+      if (val) return val
+    } catch {
+      // fall through
     }
-    const fresh = await generateHostIdentity()
-    await this.persistIdentity(fresh)
-    this.identity = fresh
-    this.lastShare = null
-    await this.orca.storage.delete(STORAGE_SHARE_KEY).catch(() => undefined)
-    this.broadcastState()
-    return this.buildState()
+    try {
+      const fallback = await this.orca.storage.get(fallbackKey)
+      if (typeof fallback === 'string') return fallback
+    } catch {
+      // ignore
+    }
+    return null
+  }
+
+  private async writeSecretOrFallback(
+    secretKey: string,
+    fallbackKey: string,
+    serialized: string
+  ): Promise<void> {
+    try {
+      await this.orca.secrets.set(secretKey, serialized)
+      await this.orca.storage.delete(fallbackKey).catch(() => undefined)
+    } catch {
+      this.orca.log(`OS keyring unavailable for ${secretKey}; falling back to plugin storage`)
+      await this.orca.storage.set(fallbackKey, serialized)
+    }
+  }
+
+  private activeShare(): PersistedShare | null {
+    if (!this.lastShare) return null
+    if (this.lastShare.expiresAt <= this.now()) {
+      void this.expireCurrentShare()
+      return null
+    }
+    if (this.hostIdentity && this.lastShare.serverId !== this.hostIdentity.serverId) {
+      return null
+    }
+    if (this.settings.relayUrl && this.lastShare.relayUrl !== this.settings.relayUrl) {
+      return null
+    }
+    return this.lastShare
+  }
+
+  private async authorizeDevice(ctx: AuthorizeDeviceContext): Promise<AuthorizeDeviceVerdict> {
+    const existing = this.pairedDevices.find((d) => d.deviceId === ctx.deviceId)
+
+    if (ctx.phase === 'pre') {
+      if (!ctx.pairing) {
+        if (existing) return { ok: true }
+        return { ok: false, code: 'unknown-device', message: 'Device is not paired with this Orca host' }
+      }
+      const share = this.activeShare()
+      if (!share) {
+        return {
+          ok: false,
+          code: 'pairing-invalid',
+          message: 'Share code has expired or was deleted on the host'
+        }
+      }
+      return { ok: true, pairingSecret: share.pairingSecret }
+    }
+
+    // phase === 'final'
+    const now = this.now()
+    if (ctx.pairing) {
+      const share = this.activeShare()
+      if (!share || !ctx.pairingSecret || ctx.pairingSecret !== share.pairingSecret) {
+        return {
+          ok: false,
+          code: 'pairing-invalid',
+          message: 'Pairing secret is invalid or expired'
+        }
+      }
+      if (existing) {
+        existing.name = ctx.deviceName || existing.name
+        existing.lastSeenAt = now
+      } else {
+        this.pairedDevices.unshift({
+          deviceId: ctx.deviceId,
+          name: ctx.deviceName || 'Remote device',
+          pairedAt: now,
+          lastSeenAt: now
+        })
+      }
+      await this.savePairedDevices().catch(() => undefined)
+      this.broadcastState()
+      return { ok: true, orcaPairingCode: (await this.freshOrcaOffer()) ?? share.orcaPairingCode }
+    }
+
+    if (!existing) {
+      return { ok: false, code: 'unknown-device', message: 'Device was removed by host' }
+    }
+    existing.lastSeenAt = now
+    await this.savePairedDevices().catch(() => undefined)
+    if (ctx.wantOrcaOffer) {
+      const orcaPairingCode = await this.freshOrcaOffer()
+      return orcaPairingCode ? { ok: true, orcaPairingCode } : { ok: true }
+    }
+    return { ok: true }
+  }
+
+  /** A not-yet-used Orca pairing offer (`orca pair` reuses an unused one, or makes a new one). */
+  private async freshOrcaOffer(): Promise<string | null> {
+    try {
+      return (await this.cli.createPairingOffer({ grantDesktopControl: true })).pairingCode
+    } catch (err) {
+      this.orca.log(`Could not create an Orca pairing offer: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
   }
 
   private buildHostDto(): HostStatusDto {
     const snap: HostBridgeSnapshot | null = this.hostBridge?.snapshot() ?? null
-    const shareMatches =
-      this.lastShare &&
-      this.identity &&
-      this.lastShare.serverId === this.identity.serverId &&
-      (!this.settings.relayUrl || this.lastShare.relayUrl === this.safeNormalizeUrl(this.settings.relayUrl))
+    const share = this.activeShare()
 
     let localOrcaEndpoint = snap?.localOrcaEndpoint ?? null
     if (!localOrcaEndpoint) {
@@ -265,16 +505,20 @@ class RelayController {
     return {
       status: snap?.status ?? 'stopped',
       relayUrl: snap?.relayUrl ?? this.settings.relayUrl,
-      serverId: snap?.serverId ?? this.identity?.serverId ?? null,
+      serverId: snap?.serverId ?? this.hostIdentity?.serverId ?? null,
       localOrcaEndpoint,
       activeConnections: snap?.activeConnections ?? 0,
       totalConnections: snap?.totalConnections ?? 0,
       bytesUp: snap?.bytesUp ?? 0,
       bytesDown: snap?.bytesDown ?? 0,
+      rateUp: this.rate.up,
+      rateDown: this.rate.down,
       connectedAt: snap?.connectedAt ?? null,
       lastError: snap?.lastError ?? this.hostLastError,
-      shareCode: shareMatches ? this.lastShare!.shareCode : null,
-      shareCodeCreatedAt: shareMatches ? this.lastShare!.createdAt : null
+      shareCode: share?.shareCode ?? null,
+      shareCodeCreatedAt: share?.createdAt ?? null,
+      shareCodeExpiresAt: share?.expiresAt ?? null,
+      pairedDevices: [...this.pairedDevices]
     }
   }
 
@@ -289,7 +533,6 @@ class RelayController {
         localPort: live?.localPort ?? record.localPort,
         localEndpoint: live?.localEndpoint ?? `ws://127.0.0.1:${record.localPort}`,
         environmentName: record.environmentName,
-        autoStart: record.autoStart,
         status: live?.status ?? 'stopped',
         activeConnections: live?.activeConnections ?? 0,
         totalConnections: live?.totalConnections ?? 0,
@@ -304,8 +547,7 @@ class RelayController {
   buildState(): RelayStateDto {
     return {
       relayUrl: this.settings.relayUrl,
-      autoStartHost: this.settings.autoStartHost,
-      autoStartTunnels: this.settings.autoStartTunnels,
+      launcherUrl: this.settings.launcherUrl,
       localPortRangeStart: this.settings.localPortRangeStart,
       host: this.buildHostDto(),
       tunnels: this.buildTunnelDtos()
@@ -331,35 +573,31 @@ class RelayController {
     if (!this.orca.host.has('statusBar.update')) return
 
     const listeningTunnels = state.tunnels.filter((t) => t.status === 'listening').length
-    const activeConns =
-      state.host.activeConnections +
-      state.tunnels.reduce((sum, t) => sum + t.activeConnections, 0)
+    // Each connected device holds exactly one multiplexed tunnel to this host.
+    const devices = state.host.activeConnections
+    const text = devices > 0 ? `Relay: ${devices}` : 'Relay'
 
-    let text = 'Relay: Off'
+    // Colour = relay link health; green means this Orca is connected to the relay.
     let tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'neutral'
+    if (state.host.status === 'connected') tone = 'success'
+    else if (state.host.status === 'connecting' || state.host.status === 'reconnecting') tone = 'warning'
+    else if (state.host.status === 'error' || state.tunnels.some((t) => t.status === 'error')) tone = 'danger'
+    else if (listeningTunnels > 0) tone = 'success'
 
-    if (state.host.status === 'error' || state.tunnels.some((t) => t.status === 'error')) {
-      text = 'Relay: Error'
-      tone = 'danger'
-    } else if (state.host.status === 'reconnecting' || state.host.status === 'connecting') {
-      text = 'Relay: Connecting'
-      tone = 'warning'
-    } else if (state.host.status === 'connected' && listeningTunnels > 0) {
-      text = `Relay: Host + ${listeningTunnels}`
-      tone = 'success'
-    } else if (state.host.status === 'connected') {
-      text = activeConns > 0 ? `Relay: Host (${activeConns})` : 'Relay: Host'
-      tone = 'success'
-    } else if (listeningTunnels > 0) {
-      text = `Relay: ${listeningTunnels} tunnel${listeningTunnels > 1 ? 's' : ''}`
-      tone = 'accent'
+    const statusLabel: Record<string, string> = {
+      connected: 'connected to relay',
+      connecting: 'connecting to relay…',
+      reconnecting: 'reconnecting to relay…',
+      error: 'relay connection error',
+      stopped: 'not sharing'
     }
-
     const tooltipParts = [
-      `Host: ${state.host.status}`,
-      `Client tunnels: ${listeningTunnels}/${state.tunnels.length} listening`
+      `Remote Relay: ${statusLabel[state.host.status] ?? state.host.status}`,
+      `${devices} device${devices === 1 ? '' : 's'} connected`
     ]
-    if (activeConns > 0) tooltipParts.push(`Active streams: ${activeConns}`)
+    if (state.tunnels.length > 0) {
+      tooltipParts.push(`${listeningTunnels}/${state.tunnels.length} remote Orca linked`)
+    }
 
     void this.orca.host
       .call('statusBar.update', {
@@ -384,7 +622,7 @@ class RelayController {
       await this.orca.settings.set('relayUrl', normalizedUrl).catch(() => undefined)
     }
 
-    const identity = await this.ensureIdentity()
+    const identity = await this.ensureHostIdentity()
 
     if (this.hostBridge) {
       await this.hostBridge.stop()
@@ -395,7 +633,9 @@ class RelayController {
     const bridge = new RelayHostBridge({
       relayUrl: normalizedUrl,
       identity,
+      hostName: this.cli.getHostDisplayName(),
       getLocalOrcaWsEndpoint: () => this.cli.discoverLocalWsEndpoint().wsEndpoint,
+      authorizeDevice: (ctx) => this.authorizeDevice(ctx),
       onStateChange: () => this.broadcastState(),
       log: (msg) => this.orca.log(msg)
     })
@@ -426,10 +666,10 @@ class RelayController {
   }
 
   private async generateHostShareCode(options?: {
-    rotate?: boolean
-    grantDesktopControl?: boolean
     relayUrl?: string
-  }): Promise<{ shareCode: string; state: RelayStateDto }> {
+    launcherUrl?: string
+    ttlMs?: number
+  }): Promise<{ shareCode: string; expiresAt: number; state: RelayStateDto }> {
     const rawUrl = options?.relayUrl?.trim() || this.settings.relayUrl
     if (!rawUrl) {
       throw Object.assign(new Error('Set a Relay WebSocket URL before generating a share code'), {
@@ -437,40 +677,93 @@ class RelayController {
       })
     }
     const relayUrl = normalizeRelayWsUrl(rawUrl)
-    const identity = await this.ensureIdentity()
 
-    // Ensure host bridge is active on this relay URL.
-    if (
-      !this.hostBridge ||
-      this.hostBridge.snapshot().relayUrl !== relayUrl ||
-      this.hostBridge.snapshot().status === 'stopped' ||
-      this.hostBridge.snapshot().status === 'error'
-    ) {
-      await this.startHost(relayUrl)
+    const rawLauncher =
+      options?.launcherUrl !== undefined ? options.launcherUrl.trim() : this.settings.launcherUrl
+    const launcherUrl = rawLauncher ? normalizeLauncherUrl(rawLauncher) : ''
+    if (launcherUrl !== this.settings.launcherUrl) {
+      this.settings.launcherUrl = launcherUrl
+      await this.orca.storage.set(STORAGE_LAUNCHER_URL_KEY, launcherUrl).catch(() => undefined)
     }
 
+    const identity = await this.ensureHostIdentity()
+
+    if (
+      this.autoConnectHost &&
+      (!this.hostBridge ||
+        this.hostBridge.snapshot().relayUrl !== relayUrl ||
+        this.hostBridge.snapshot().status === 'stopped' ||
+        this.hostBridge.snapshot().status === 'error')
+    ) {
+      await this.startHost(relayUrl)
+    } else if (relayUrl !== this.settings.relayUrl) {
+      this.settings.relayUrl = relayUrl
+      await this.orca.settings.set('relayUrl', relayUrl).catch(() => undefined)
+    }
+
+    const hadExisting = this.lastShare !== null
     const offer = await this.cli.createPairingOffer({
-      rotate: options?.rotate,
-      grantDesktopControl: options?.grantDesktopControl
+      rotate: hadExisting,
+      grantDesktopControl: true
     })
+
+    const createdAt = this.now()
+    const ttlMs =
+      typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+        ? Math.floor(options.ttlMs)
+        : DEFAULT_SHARE_TTL_MS
+    const expiresAt = createdAt + ttlMs
+    const pairingSecret = randomToken(24)
 
     const shareCode = encodeRelayShareCode({
       v: 1,
       relayUrl,
       serverId: identity.serverId,
       hostName: this.cli.getHostDisplayName(),
-      orcaPairingCode: offer.pairingCode
+      pairingSecret,
+      expiresAt,
+      ...(launcherUrl ? { launcherUrl } : {})
     })
 
     this.lastShare = {
       shareCode,
-      createdAt: Date.now(),
+      pairingSecret,
+      orcaPairingCode: offer.pairingCode,
+      createdAt,
+      expiresAt,
       serverId: identity.serverId,
-      relayUrl
+      relayUrl,
+      launcherUrl
     }
+    this.scheduleShareExpiry()
     await this.orca.storage.set(STORAGE_SHARE_KEY, this.lastShare).catch(() => undefined)
     this.broadcastState()
-    return { shareCode, state: this.buildState() }
+    return { shareCode, expiresAt, state: this.buildState() }
+  }
+
+  private async deleteHostShareCode(): Promise<RelayStateDto> {
+    this.lastShare = null
+    this.clearShareExpiryTimer()
+    await this.orca.storage.delete(STORAGE_SHARE_KEY).catch(() => undefined)
+    await this.cli
+      .createPairingOffer({ rotate: true, grantDesktopControl: true })
+      .catch((err) => {
+        this.orca.log(
+          `Could not rotate Orca pairing offer while deleting share code: ${err instanceof Error ? err.message : String(err)}`
+        )
+      })
+    this.broadcastState()
+    return this.buildState()
+  }
+
+  private async removePairedDevice(deviceId: string): Promise<RelayStateDto> {
+    const before = this.pairedDevices.length
+    this.pairedDevices = this.pairedDevices.filter((d) => d.deviceId !== deviceId)
+    if (this.pairedDevices.length !== before) {
+      await this.savePairedDevices()
+      this.broadcastState()
+    }
+    return this.buildState()
   }
 
   private async startTunnelInternal(record: PersistedTunnel): Promise<RelayClientTunnel> {
@@ -483,6 +776,7 @@ class RelayController {
       this.liveTunnels.delete(record.id)
     }
 
+    const deviceIdentity = await this.ensureDeviceIdentity()
     const tunnel = new RelayClientTunnel({
       id: record.id,
       name: record.name,
@@ -490,6 +784,8 @@ class RelayController {
       serverId: record.serverId,
       localPort: record.localPort,
       environmentName: record.environmentName,
+      deviceIdentity,
+      deviceName: this.cli.getHostDisplayName(),
       onStateChange: () => this.broadcastState(),
       log: (msg) => this.orca.log(msg)
     })
@@ -506,16 +802,15 @@ class RelayController {
   private async connectViaShareCode(input: {
     shareCode: string
     name?: string
-    registerInOrca?: boolean
   }): Promise<{ tunnel: TunnelStatusDto; registered: boolean; state: RelayStateDto }> {
-    const decoded = decodeRelayShareCode(input.shareCode)
+    const decoded = decodeRelayShareCode(input.shareCode, { nowMs: this.now() })
     const displayName =
       input.name?.trim() || decoded.hostName?.trim() || `relay-${decoded.serverId.slice(0, 8)}`
 
-    // Reuse existing tunnel for the same (relayUrl, serverId) so port & environment stay stable.
     let record = this.persistedTunnels.find(
       (t) => t.relayUrl === decoded.relayUrl && t.serverId === decoded.serverId
     )
+    const isNew = !record
 
     if (!record) {
       const reserved = new Set(this.persistedTunnels.map((t) => t.localPort))
@@ -527,8 +822,7 @@ class RelayController {
         serverId: decoded.serverId,
         localPort,
         environmentName: displayName,
-        autoStart: true,
-        createdAt: Date.now()
+        createdAt: this.now()
       }
       this.persistedTunnels.push(record)
     } else if (input.name?.trim()) {
@@ -537,12 +831,29 @@ class RelayController {
     }
 
     const tunnel = await this.startTunnelInternal(record)
+    let pairedOrcaCode: string | null = decoded.orcaPairingCode ?? null
+    try {
+      if (typeof this.performInitialPairHandshake === 'function') {
+        pairedOrcaCode =
+          (await this.performInitialPairHandshake(decoded.pairingSecret)) ?? pairedOrcaCode
+      } else if (this.performInitialPairHandshake) {
+        pairedOrcaCode = (await tunnel.pair(decoded.pairingSecret)) ?? pairedOrcaCode
+      }
+    } catch (err) {
+      if (isNew) {
+        this.persistedTunnels = this.persistedTunnels.filter((t) => t.id !== record!.id)
+        this.liveTunnels.delete(record.id)
+        await tunnel.stop().catch(() => undefined)
+      }
+      throw err
+    }
+
     const localEndpoint = `ws://127.0.0.1:${tunnel.snapshot().localPort}`
     record.localPort = tunnel.snapshot().localPort
 
     let registered = false
-    if (input.registerInOrca !== false) {
-      const rewritten = rewriteOrcaPairingEndpoint(decoded.orcaPairingCode, localEndpoint)
+    if (pairedOrcaCode) {
+      const rewritten = rewriteOrcaPairingEndpoint(pairedOrcaCode, localEndpoint)
       const env = await this.cli.addEnvironment(record.environmentName, rewritten)
       record.environmentName = env.name
       registered = true
@@ -602,20 +913,6 @@ class RelayController {
     this.orca.panels.handle('relay.state', async () => this.buildState())
 
     this.orca.panels.handle('relay.settings.save', async (input) => {
-      if (typeof input.relayUrl === 'string') {
-        const trimmed = input.relayUrl.trim()
-        const normalized = trimmed ? normalizeRelayWsUrl(trimmed) : ''
-        this.settings.relayUrl = normalized
-        await this.orca.settings.set('relayUrl', normalized)
-      }
-      if (typeof input.autoStartHost === 'boolean') {
-        this.settings.autoStartHost = input.autoStartHost
-        await this.orca.settings.set('autoStartHost', input.autoStartHost)
-      }
-      if (typeof input.autoStartTunnels === 'boolean') {
-        this.settings.autoStartTunnels = input.autoStartTunnels
-        await this.orca.settings.set('autoStartTunnels', input.autoStartTunnels)
-      }
       if (typeof input.localPortRangeStart === 'number') {
         const port = Math.floor(input.localPortRangeStart)
         if (port < 1024 || port > 65000) {
@@ -626,6 +923,33 @@ class RelayController {
         this.settings.localPortRangeStart = port
         await this.orca.settings.set('localPortRangeStart', port)
       }
+
+      if (typeof input.launcherUrl === 'string') {
+        const trimmed = input.launcherUrl.trim()
+        const normalized = trimmed ? normalizeLauncherUrl(trimmed) : ''
+        this.settings.launcherUrl = normalized
+        await this.orca.storage.set(STORAGE_LAUNCHER_URL_KEY, normalized)
+      }
+
+      if (typeof input.relayUrl === 'string') {
+        const trimmed = input.relayUrl.trim()
+        const normalized = trimmed ? normalizeRelayWsUrl(trimmed) : ''
+        const changed = normalized !== this.settings.relayUrl
+        this.settings.relayUrl = normalized
+        await this.orca.settings.set('relayUrl', normalized)
+
+        if (normalized) {
+          if (this.autoConnectHost) {
+            await this.startHost(normalized)
+          }
+        } else if (changed || this.hostBridge) {
+          await this.stopHost()
+          if (this.lastShare) {
+            await this.deleteHostShareCode()
+          }
+        }
+      }
+
       this.broadcastState()
       return this.buildState()
     })
@@ -636,12 +960,18 @@ class RelayController {
       return { relayUrl: normalized, ...res }
     })
 
-    this.orca.panels.handle('relay.host.start', async (input) => this.startHost(input?.relayUrl))
-    this.orca.panels.handle('relay.host.stop', async () => this.stopHost())
+    this.orca.panels.handle('relay.clipboard.copy', async ({ text }) => {
+      const ok = await copyToSystemClipboard(text)
+      return { ok }
+    })
+
     this.orca.panels.handle('relay.host.generateShare', async (input) =>
       this.generateHostShareCode(input)
     )
-    this.orca.panels.handle('relay.host.resetIdentity', async () => this.resetIdentity())
+    this.orca.panels.handle('relay.host.deleteShare', async () => this.deleteHostShareCode())
+    this.orca.panels.handle('relay.host.removeDevice', async ({ deviceId }) =>
+      this.removePairedDevice(deviceId)
+    )
 
     this.orca.panels.handle('relay.tunnel.connect', async (input) =>
       this.connectViaShareCode(input)
@@ -649,7 +979,7 @@ class RelayController {
     this.orca.panels.handle('relay.tunnel.start', async ({ id }) => this.startTunnelById(id))
     this.orca.panels.handle('relay.tunnel.stop', async ({ id }) => this.stopTunnelById(id))
     this.orca.panels.handle('relay.tunnel.remove', async ({ id, removeEnvironment }) =>
-      this.removeTunnelById(id, removeEnvironment === true)
+      this.removeTunnelById(id, removeEnvironment !== false)
     )
   }
 
@@ -695,9 +1025,60 @@ function isPersistedShare(value: unknown): value is PersistedShare {
   const v = value as Record<string, unknown>
   return (
     typeof v.shareCode === 'string' &&
+    typeof v.pairingSecret === 'string' &&
+    typeof v.orcaPairingCode === 'string' &&
     typeof v.createdAt === 'number' &&
+    typeof v.expiresAt === 'number' &&
     typeof v.serverId === 'string' &&
     typeof v.relayUrl === 'string'
+  )
+}
+
+function copyToSystemClipboard(text: string): Promise<boolean> {
+  const candidates: Array<[string, string[]]> =
+    process.platform === 'darwin'
+      ? [['pbcopy', []]]
+      : process.platform === 'win32'
+        ? [['clip', []]]
+        : [
+            ['wl-copy', []],
+            ['xclip', ['-selection', 'clipboard']],
+            ['xsel', ['--clipboard', '--input']]
+          ]
+
+  const tryOne = (index: number): Promise<boolean> => {
+    const entry = candidates[index]
+    if (!entry) return Promise.resolve(false)
+    const [cmd, args] = entry
+    return new Promise((resolve) => {
+      let settled = false
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        resolve(ok)
+      }
+      try {
+        const child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] })
+        child.once('error', () => done(false))
+        child.once('close', (code) => done(code === 0))
+        child.stdin?.end(text)
+      } catch {
+        done(false)
+      }
+    }).then((ok) => (ok ? true : tryOne(index + 1)))
+  }
+
+  return tryOne(0)
+}
+
+function isPairedDevice(value: unknown): value is PairedDeviceDto {
+  if (!value || typeof value !== 'object') return false
+  const v = value as Record<string, unknown>
+  return (
+    typeof v.deviceId === 'string' &&
+    typeof v.name === 'string' &&
+    typeof v.pairedAt === 'number' &&
+    typeof v.lastSeenAt === 'number'
   )
 }
 

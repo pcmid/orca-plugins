@@ -1,61 +1,48 @@
-// Bidirectional OpenChamber-relay bridge for Orca-to-Orca remote access.
-// - RelayHostBridge: outbound host-control + per-client host-data <-> local Orca WebSocket.
-// - RelayClientTunnel: localhost WebSocket proxy <-> outbound relay client sockets.
+// Bidirectional E2EE multiplexed OpenChamber-relay bridge for Orca.
+// - RelayHostBridge: accepts multiplexed E2EE tunnels over OpenChamber relay and forwards
+//   both Orca Web HTTP static assets (web-index.html + ./assets/*) and Orca WebSocket traffic
+//   to the local Orca runtime (127.0.0.1:<port>).
+// - RelayClientTunnel: maintains ONE persistent E2EE multiplexed tunnel per remote Orca and
+//   exposes a localhost RFC 6455 WebSocket proxy for the local Orca runtime.
 
-import { randomBytes } from 'node:crypto'
+import {
+  acceptHostTunnel,
+  connectClientTunnel,
+  type AuthorizeDeviceContext,
+  type AuthorizeDeviceVerdict,
+  type CryptoIdentity,
+  type MuxConnection,
+  type MuxHttpRequest,
+  type MuxHttpResponder,
+  type MuxWebSocket
+} from '../launcher/tunnel.js'
 import { LocalWsServer, type LocalWsConnection } from './local-ws-server.ts'
 import {
   CLOSE_CONTROL_REPLACED,
-  CLOSE_HOST_UNAVAILABLE,
-  CLOSE_LIMIT_EXCEEDED,
-  CLOSE_SERVICE_RESTART,
-  PENDING_MAX_BYTES,
-  PENDING_MAX_FRAMES,
-  buildClientWsUrl,
   buildHostWsUrl,
   parseControlMessage,
-  parseRelayRetire,
   relayHealthUrl,
   type HostIdentity
 } from './relay-protocol.ts'
 
-type QueuedFrame =
-  | { isBinary: false; data: string; bytes: number }
-  | { isBinary: true; data: Uint8Array<ArrayBuffer>; bytes: number }
-
-class FrameQueue {
-  private frames: QueuedFrame[] = []
-  private totalBytes = 0
-
-  push(frame: QueuedFrame): boolean {
-    if (this.frames.length + 1 > PENDING_MAX_FRAMES || this.totalBytes + frame.bytes > PENDING_MAX_BYTES) {
-      return false
-    }
-    this.frames.push(frame)
-    this.totalBytes += frame.bytes
-    return true
-  }
-
-  drain(send: (frame: QueuedFrame) => boolean): boolean {
-    const batch = this.frames
-    this.frames = []
-    this.totalBytes = 0
-    for (const frame of batch) {
-      if (!send(frame)) return false
-    }
-    return true
-  }
-
-  clear(): void {
-    this.frames = []
-    this.totalBytes = 0
-  }
-}
-
-function sanitizeClientCloseCode(code: number): number {
-  if (code === 1000 || (code >= 3000 && code <= 4999)) return code
-  return 1000
-}
+const HOP_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'cookie',
+  'origin',
+  'referer',
+  'content-encoding',
+  'content-length',
+  'set-cookie',
+  'x-frame-options'
+])
 
 function toUint8Array(data: unknown): Uint8Array<ArrayBuffer> | null {
   if (data instanceof ArrayBuffer) return new Uint8Array(data)
@@ -70,8 +57,9 @@ function toUint8Array(data: unknown): Uint8Array<ArrayBuffer> | null {
 function safeCloseWebSocket(ws: WebSocket | null, code = 1000, reason = ''): void {
   if (!ws) return
   if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return
+  const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000
   try {
-    ws.close(sanitizeClientCloseCode(code), reason.slice(0, 120))
+    ws.close(safeCode, reason.slice(0, 120))
   } catch {
     try {
       ws.close()
@@ -79,6 +67,32 @@ function safeCloseWebSocket(ws: WebSocket | null, code = 1000, reason = ''): voi
       // ignore
     }
   }
+}
+
+function wsEndpointToHttpOrigin(wsEndpoint: string): string {
+  const url = new URL(wsEndpoint)
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:'
+  url.pathname = ''
+  url.search = ''
+  url.hash = ''
+  return url.toString().replace(/\/$/, '')
+}
+
+function sanitizeResponseHeaders(headers: Headers): Array<[string, string]> {
+  const out: Array<[string, string]> = []
+  headers.forEach((rawValue, rawName) => {
+    const name = rawName.toLowerCase()
+    if (HOP_HEADERS.has(name)) return
+    const value =
+      name === 'content-security-policy'
+        ? rawValue
+            .split(';')
+            .filter((part) => !/^\s*frame-ancestors\b/i.test(part))
+            .join(';')
+        : rawValue
+    out.push([name, value])
+  })
+  return out
 }
 
 export type HostBridgeStatus = 'stopped' | 'connecting' | 'connected' | 'reconnecting' | 'error'
@@ -99,25 +113,20 @@ export type HostBridgeSnapshot = {
 export type RelayHostBridgeOptions = {
   relayUrl: string
   identity: HostIdentity
+  hostName?: string
   getLocalOrcaWsEndpoint: () => string
+  authorizeDevice: (
+    ctx: AuthorizeDeviceContext
+  ) => AuthorizeDeviceVerdict | Promise<AuthorizeDeviceVerdict>
   onStateChange?: (snapshot: HostBridgeSnapshot) => void
   log?: (message: string) => void
   initialReconnectMs?: number
   maxReconnectMs?: number
 }
 
-type HostSession = {
-  connectionId: string
-  relayWs: WebSocket
-  localWs: WebSocket
-  toLocalQueue: FrameQueue
-  toRelayQueue: FrameQueue
-  closed: boolean
-}
-
 export class RelayHostBridge {
   private readonly options: RelayHostBridgeOptions
-  private readonly sessions = new Map<string, HostSession>()
+  private readonly tunnels = new Map<string, MuxConnection>()
   private controlWs: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempt = 0
@@ -141,7 +150,7 @@ export class RelayHostBridge {
       relayUrl: this.options.relayUrl,
       serverId: this.options.identity.serverId,
       localOrcaEndpoint: this.localOrcaEndpoint,
-      activeConnections: this.sessions.size,
+      activeConnections: this.tunnels.size,
       totalConnections: this.totalConnections,
       bytesUp: this.bytesUp,
       bytesDown: this.bytesDown,
@@ -154,7 +163,6 @@ export class RelayHostBridge {
     this.stopping = false
     this.reconnectAttempt = 0
     this.lastError = null
-    // Validate local Orca endpoint eagerly so user gets immediate feedback if Orca WS isn't up.
     this.localOrcaEndpoint = this.options.getLocalOrcaWsEndpoint()
     await this.connectControl()
   }
@@ -169,8 +177,9 @@ export class RelayHostBridge {
     this.controlWs = null
     safeCloseWebSocket(control, 1000, 'Host stopped')
 
-    for (const connectionId of [...this.sessions.keys()]) {
-      this.closeSession(connectionId, 1001, 'Host stopped')
+    for (const [connectionId, tunnel] of [...this.tunnels]) {
+      this.tunnels.delete(connectionId)
+      tunnel.close(1001, 'Host stopped')
     }
     this.status = 'stopped'
     this.connectedAt = null
@@ -232,7 +241,12 @@ export class RelayHostBridge {
         return
       }
       if (msg.type === 'disconnected') {
-        this.closeSession(msg.connectionId, 1001, 'Client disconnected')
+        const existing = this.tunnels.get(msg.connectionId)
+        if (existing) {
+          this.tunnels.delete(msg.connectionId)
+          existing.close(1001, 'Client disconnected')
+          this.emitChange()
+        }
       }
     })
 
@@ -286,15 +300,15 @@ export class RelayHostBridge {
 
   private async attachConnection(connectionId: string): Promise<void> {
     if (this.stopping) return
-    if (this.sessions.has(connectionId)) {
-      this.closeSession(connectionId, 1000, 'Replaced')
+    const prev = this.tunnels.get(connectionId)
+    if (prev) {
+      this.tunnels.delete(connectionId)
+      prev.close(1000, 'Replaced')
     }
 
-    let localEndpoint: string
     let dataUrl: string
     try {
-      localEndpoint = this.options.getLocalOrcaWsEndpoint()
-      this.localOrcaEndpoint = localEndpoint
+      this.localOrcaEndpoint = this.options.getLocalOrcaWsEndpoint()
       dataUrl = await buildHostWsUrl(
         this.options.relayUrl,
         this.options.identity,
@@ -303,161 +317,183 @@ export class RelayHostBridge {
       )
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err)
-      this.options.log?.(`Failed to attach connection ${connectionId}: ${this.lastError}`)
+      this.options.log?.(`Failed to attach ${connectionId}: ${this.lastError}`)
       this.emitChange()
       return
     }
 
     if (this.stopping) return
+    const ws = new WebSocket(dataUrl)
+    ws.binaryType = 'arraybuffer'
 
-    const relayWs = new WebSocket(dataUrl)
-    relayWs.binaryType = 'arraybuffer'
-    const localWs = new WebSocket(localEndpoint)
+    try {
+      const hostIdentity: CryptoIdentity = {
+        id: this.options.identity.serverId,
+        serverId: this.options.identity.serverId,
+        publicJwk: this.options.identity.publicJwk,
+        privateKey: this.options.identity.privateKey,
+        privateJwk: this.options.identity.privateJwk
+      }
+
+      const tunnel = await acceptHostTunnel(ws, {
+        hostIdentity,
+        hostName: this.options.hostName ?? 'orca-host',
+        authorizeDevice: this.options.authorizeDevice,
+        onHttpRequest: (req, responder) => this.forwardLocalHttp(req, responder),
+        onWebSocketOpen: (path, muxWs) => this.forwardLocalWebSocket(path, muxWs),
+        onTraffic: ({ up, down }) => {
+          this.bytesDown += up
+          this.bytesUp += down
+        },
+        onClose: () => {
+          if (this.tunnels.get(connectionId) === tunnel) {
+            this.tunnels.delete(connectionId)
+            this.emitChange()
+          }
+        }
+      })
+
+      if (this.stopping) {
+        tunnel.close(1001, 'Host stopped')
+        return
+      }
+
+      this.tunnels.set(connectionId, tunnel)
+      this.totalConnections += 1
+      this.emitChange()
+    } catch (err) {
+      this.options.log?.(
+        `Rejected or failed tunnel ${connectionId}: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+  }
+
+  private async forwardLocalHttp(req: MuxHttpRequest, responder: MuxHttpResponder): Promise<void> {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      responder.sendError(405, 'Method Not Allowed')
+      return
+    }
+
+    let localEndpoint: string
+    try {
+      localEndpoint = this.options.getLocalOrcaWsEndpoint()
+      this.localOrcaEndpoint = localEndpoint
+    } catch (err) {
+      responder.sendError(503, err instanceof Error ? err.message : 'Local Orca unavailable')
+      return
+    }
+
+    const origin = wsEndpointToHttpOrigin(localEndpoint)
+    const rawPath = req.path.startsWith('/') ? req.path : `/${req.path}`
+    const normalizedPath = rawPath === '/' || rawPath === '' ? '/web-index.html' : rawPath
+    const targetUrl = `${origin}${normalizedPath}`
+
+    const forwardHeaders: Record<string, string> = {}
+    for (const [k, v] of req.headers) {
+      const lower = k.toLowerCase()
+      if (HOP_HEADERS.has(lower) || lower === 'accept-encoding') continue
+      forwardHeaders[lower] = v
+    }
+
+    try {
+      const res = await fetch(targetUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        redirect: 'manual',
+        signal: req.signal
+      })
+      const headers = sanitizeResponseHeaders(res.headers)
+      if (req.method === 'HEAD' || res.status === 204 || res.status === 304) {
+        await responder.sendResponse({
+          status: res.status,
+          statusText: res.statusText,
+          headers,
+          body: null
+        })
+        return
+      }
+      const bodyBytes = new Uint8Array(await res.arrayBuffer())
+      await responder.sendResponse({
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+        body: bodyBytes
+      })
+    } catch (err) {
+      if (req.signal.aborted) return
+      responder.sendError(502, err instanceof Error ? err.message : 'Local Orca HTTP request failed')
+    }
+  }
+
+  private async forwardLocalWebSocket(path: string, muxWs: MuxWebSocket): Promise<void> {
+    const base = this.options.getLocalOrcaWsEndpoint()
+    this.localOrcaEndpoint = base
+    const wsUrl = path && path !== '/' ? `${base}${path.startsWith('/') ? path : `/${path}`}` : base
+
+    const localWs = new WebSocket(wsUrl)
     localWs.binaryType = 'arraybuffer'
 
-    const session: HostSession = {
-      connectionId,
-      relayWs,
-      localWs,
-      toLocalQueue: new FrameQueue(),
-      toRelayQueue: new FrameQueue(),
-      closed: false
-    }
-    this.sessions.set(connectionId, session)
-    this.totalConnections += 1
-    this.emitChange()
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        safeCloseWebSocket(localWs, 1006, 'Local Orca WS open timeout')
+        reject(new Error('Local Orca WebSocket open timeout'))
+      }, 10_000)
 
-    let relayRetired: { code: number; reason: string } | null = null
-
-    const forwardToLocal = (frame: QueuedFrame): boolean => {
-      if (localWs.readyState !== WebSocket.OPEN) return false
-      try {
-        localWs.send(frame.data)
-        this.bytesUp += frame.bytes
-        return true
-      } catch {
-        return false
-      }
-    }
-
-    const forwardToRelay = (frame: QueuedFrame): boolean => {
-      if (relayWs.readyState !== WebSocket.OPEN) return false
-      try {
-        relayWs.send(frame.data)
-        this.bytesDown += frame.bytes
-        return true
-      } catch {
-        return false
-      }
-    }
-
-    localWs.addEventListener('open', () => {
-      if (session.closed) return
-      if (!session.toLocalQueue.drain(forwardToLocal)) {
-        this.closeSession(connectionId, 1011, 'Failed flushing frames to local Orca')
-      }
-    })
-
-    relayWs.addEventListener('open', () => {
-      if (session.closed) return
-      if (!session.toRelayQueue.drain(forwardToRelay)) {
-        this.closeSession(connectionId, 1011, 'Failed flushing frames to relay')
-      }
-    })
-
-    relayWs.addEventListener('message', (event) => {
-      if (session.closed) return
-      if (typeof event.data === 'string') {
-        const retire = parseRelayRetire(event.data)
-        if (retire) {
-          relayRetired = { code: retire.code, reason: retire.reason }
-          this.closeSession(connectionId, retire.code, retire.reason)
-          return
-        }
-        const frame: QueuedFrame = {
-          isBinary: false,
-          data: event.data,
-          bytes: Buffer.byteLength(event.data, 'utf8')
-        }
-        if (localWs.readyState === WebSocket.OPEN) {
-          if (!forwardToLocal(frame)) {
-            this.closeSession(connectionId, 1011, 'Local Orca send failed')
-          }
-        } else if (!session.toLocalQueue.push(frame)) {
-          this.closeSession(connectionId, CLOSE_HOST_UNAVAILABLE, 'Local Orca buffer overflow')
-        }
-        return
-      }
-      const bytes = toUint8Array(event.data)
-      if (!bytes) return
-      const frame: QueuedFrame = { isBinary: true, data: bytes, bytes: bytes.byteLength }
-      if (localWs.readyState === WebSocket.OPEN) {
-        if (!forwardToLocal(frame)) {
-          this.closeSession(connectionId, 1011, 'Local Orca send failed')
-        }
-      } else if (!session.toLocalQueue.push(frame)) {
-        this.closeSession(connectionId, CLOSE_HOST_UNAVAILABLE, 'Local Orca buffer overflow')
-      }
-    })
-
-    localWs.addEventListener('message', (event) => {
-      if (session.closed) return
-      if (typeof event.data === 'string') {
-        const frame: QueuedFrame = {
-          isBinary: false,
-          data: event.data,
-          bytes: Buffer.byteLength(event.data, 'utf8')
-        }
-        if (relayWs.readyState === WebSocket.OPEN) {
-          if (!forwardToRelay(frame)) {
-            this.closeSession(connectionId, 1011, 'Relay send failed')
-          }
-        } else if (!session.toRelayQueue.push(frame)) {
-          this.closeSession(connectionId, 1011, 'Relay send buffer overflow')
-        }
-        return
-      }
-      const bytes = toUint8Array(event.data)
-      if (!bytes) return
-      const frame: QueuedFrame = { isBinary: true, data: bytes, bytes: bytes.byteLength }
-      if (relayWs.readyState === WebSocket.OPEN) {
-        if (!forwardToRelay(frame)) {
-          this.closeSession(connectionId, 1011, 'Relay send failed')
-        }
-      } else if (!session.toRelayQueue.push(frame)) {
-        this.closeSession(connectionId, 1011, 'Relay send buffer overflow')
-      }
-    })
-
-    relayWs.addEventListener('close', (event) => {
-      this.closeSession(
-        connectionId,
-        relayRetired?.code ?? event.code,
-        relayRetired?.reason || event.reason || ''
+      localWs.addEventListener(
+        'open',
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+        { once: true }
+      )
+      localWs.addEventListener(
+        'error',
+        () => {
+          clearTimeout(timer)
+          reject(new Error('Failed connecting to local Orca WebSocket'))
+        },
+        { once: true }
+      )
+      localWs.addEventListener(
+        'close',
+        (ev) => {
+          clearTimeout(timer)
+          reject(new Error(ev.reason || `Local Orca closed before open (${ev.code})`))
+        },
+        { once: true }
       )
     })
-    relayWs.addEventListener('error', () => {
-      this.closeSession(connectionId, 1011, 'Relay data socket error')
+
+    muxWs.onmessage = (data) => {
+      if (localWs.readyState !== WebSocket.OPEN) return
+      try {
+        localWs.send(data)
+      } catch {
+        muxWs.close(1011, 'Local Orca send failed')
+      }
+    }
+
+    muxWs.onclose = (code, reason) => {
+      safeCloseWebSocket(localWs, code, reason)
+    }
+
+    localWs.addEventListener('message', (event) => {
+      if (muxWs.readyState !== 1) return
+      if (typeof event.data === 'string') {
+        muxWs.send(event.data)
+      } else {
+        const bytes = toUint8Array(event.data)
+        if (bytes) muxWs.send(bytes)
+      }
     })
 
     localWs.addEventListener('close', (event) => {
-      this.closeSession(connectionId, event.code, event.reason)
+      muxWs.close(event.code, event.reason)
     })
     localWs.addEventListener('error', () => {
-      this.closeSession(connectionId, 1011, 'Local Orca socket error')
+      muxWs.close(1011, 'Local Orca WebSocket error')
     })
-  }
-
-  private closeSession(connectionId: string, code: number, reason: string): void {
-    const session = this.sessions.get(connectionId)
-    if (!session || session.closed) return
-    session.closed = true
-    this.sessions.delete(connectionId)
-    session.toLocalQueue.clear()
-    session.toRelayQueue.clear()
-    safeCloseWebSocket(session.relayWs, code, reason)
-    safeCloseWebSocket(session.localWs, code, reason)
-    this.emitChange()
   }
 
   private emitChange(): void {
@@ -490,6 +526,8 @@ export type RelayClientTunnelOptions = {
   serverId: string
   localPort: number
   environmentName: string
+  deviceIdentity: CryptoIdentity
+  deviceName?: string
   onStateChange?: (snapshot: ClientTunnelSnapshot) => void
   log?: (message: string) => void
 }
@@ -497,13 +535,16 @@ export type RelayClientTunnelOptions = {
 export class RelayClientTunnel {
   private readonly options: RelayClientTunnelOptions
   private server: LocalWsServer | null = null
-  private readonly activeRelaySockets = new Set<WebSocket>()
+  private tunnel: MuxConnection | null = null
+  private connecting: Promise<MuxConnection> | null = null
+  private readonly activeStreams = new Set<MuxWebSocket>()
   private status: ClientTunnelStatus = 'stopped'
   private boundPort: number
   private totalConnections = 0
   private bytesUp = 0
   private bytesDown = 0
   private lastError: string | null = null
+  private stopping = false
 
   constructor(options: RelayClientTunnelOptions) {
     this.options = options
@@ -520,7 +561,7 @@ export class RelayClientTunnel {
       localEndpoint: `ws://127.0.0.1:${this.boundPort}`,
       environmentName: this.options.environmentName,
       status: this.status,
-      activeConnections: this.activeRelaySockets.size,
+      activeConnections: this.activeStreams.size,
       totalConnections: this.totalConnections,
       bytesUp: this.bytesUp,
       bytesDown: this.bytesDown,
@@ -530,11 +571,14 @@ export class RelayClientTunnel {
 
   async start(): Promise<number> {
     if (this.server) return this.boundPort
+    this.stopping = false
 
     const server = new LocalWsServer({
       port: this.options.localPort,
       host: '127.0.0.1',
-      onConnection: (localConn) => this.handleLocalConnection(localConn)
+      onConnection: (localConn) => {
+        void this.handleLocalConnection(localConn)
+      }
     })
 
     try {
@@ -555,13 +599,28 @@ export class RelayClientTunnel {
     }
   }
 
+  /** Performs the initial Layer 2 E2EE pairing handshake with `pairingSecret` and returns the host's Orca pairing offer. */
+  async pair(pairingSecret: string): Promise<string | null> {
+    const conn = await this.ensureTunnel(pairingSecret)
+    if (!conn.isOpen) {
+      throw new Error('Tunnel closed immediately after pairing')
+    }
+    return conn.meta.orcaPairingCode ?? null
+  }
+
   async stop(): Promise<void> {
+    this.stopping = true
     const server = this.server
     this.server = null
-    for (const ws of [...this.activeRelaySockets]) {
-      safeCloseWebSocket(ws, 1001, 'Tunnel stopped')
+    for (const stream of [...this.activeStreams]) {
+      stream.close(1001, 'Tunnel stopped')
     }
-    this.activeRelaySockets.clear()
+    this.activeStreams.clear()
+    if (this.tunnel) {
+      const t = this.tunnel
+      this.tunnel = null
+      t.close(1001, 'Tunnel stopped')
+    }
     if (server) {
       await server.close()
     }
@@ -569,105 +628,86 @@ export class RelayClientTunnel {
     this.emitChange()
   }
 
-  private handleLocalConnection(localConn: LocalWsConnection): void {
-    const connectionId = `conn_${randomBytes(8).toString('hex')}`
-    let relayUrl: string
+  private async ensureTunnel(pairingSecret: string | null = null): Promise<MuxConnection> {
+    if (this.tunnel?.isOpen) return this.tunnel
+    if (this.connecting) return this.connecting
+
+    const run = connectClientTunnel({
+      relayUrl: this.options.relayUrl,
+      serverId: this.options.serverId,
+      deviceIdentity: this.options.deviceIdentity,
+      deviceName: this.options.deviceName ?? 'orca-desktop',
+      pairingSecret,
+      onTraffic: ({ up, down }) => {
+        this.bytesUp += up
+        this.bytesDown += down
+      },
+      onClose: (code, reason) => {
+        if (this.tunnel === conn) {
+          this.tunnel = null
+        }
+        if (!this.stopping && code !== 1000) {
+          this.lastError = reason || `Relay tunnel closed (${code})`
+        }
+        this.emitChange()
+      }
+    })
+
+    let conn: MuxConnection | null = null
+    this.connecting = run
     try {
-      relayUrl = buildClientWsUrl(this.options.relayUrl, this.options.serverId, connectionId)
+      conn = await run
+      if (this.stopping) {
+        conn.close(1001, 'Tunnel stopped')
+        throw new Error('Tunnel stopped')
+      }
+      this.tunnel = conn
+      this.lastError = null
+      this.emitChange()
+      return conn
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err)
-      localConn.close(1011, this.lastError)
       this.emitChange()
-      return
+      throw err
+    } finally {
+      if (this.connecting === run) {
+        this.connecting = null
+      }
     }
+  }
 
-    const relayWs = new WebSocket(relayUrl)
-    relayWs.binaryType = 'arraybuffer'
-    this.activeRelaySockets.add(relayWs)
+  private async handleLocalConnection(localConn: LocalWsConnection): Promise<void> {
     this.totalConnections += 1
     this.emitChange()
 
-    const toRelayQueue = new FrameQueue()
+    const pendingLocalFrames: Array<string | Uint8Array<ArrayBuffer>> = []
+    let muxWs: MuxWebSocket | null = null
     let closed = false
-    let retired: { code: number; reason: string } | null = null
 
     const teardown = (code: number, reason: string) => {
       if (closed) return
       closed = true
-      toRelayQueue.clear()
-      this.activeRelaySockets.delete(relayWs)
-      safeCloseWebSocket(relayWs, code, reason)
+      pendingLocalFrames.length = 0
+      if (muxWs) {
+        this.activeStreams.delete(muxWs)
+        muxWs.close(code, reason)
+        muxWs = null
+      }
       localConn.close(code, reason)
       this.emitChange()
     }
 
-    const sendToRelay = (frame: QueuedFrame): boolean => {
-      if (relayWs.readyState !== WebSocket.OPEN) return false
-      try {
-        relayWs.send(frame.data)
-        this.bytesUp += frame.bytes
-        return true
-      } catch {
-        return false
-      }
-    }
-
-    relayWs.addEventListener('open', () => {
-      if (closed) return
-      if (!toRelayQueue.drain(sendToRelay)) {
-        teardown(1011, 'Failed flushing queued frames to relay')
-      }
-    })
-
     localConn.onMessage((data, isBinary) => {
       if (closed) return
-      const frame: QueuedFrame = isBinary
-        ? (() => {
-            const bytes = toUint8Array(data)!
-            return { isBinary: true, data: bytes, bytes: bytes.byteLength }
-          })()
-        : {
-            isBinary: false,
-            data: data as string,
-            bytes: Buffer.byteLength(data as string, 'utf8')
-          }
-
-      if (relayWs.readyState === WebSocket.OPEN) {
-        if (!sendToRelay(frame)) {
-          teardown(1011, 'Failed sending frame to relay')
-        }
-      } else if (!toRelayQueue.push(frame)) {
-        teardown(CLOSE_HOST_UNAVAILABLE, 'Relay connect buffer overflow')
-      }
-    })
-
-    relayWs.addEventListener('message', (event) => {
-      if (closed) return
-      if (typeof event.data === 'string') {
-        const retire = parseRelayRetire(event.data)
-        if (retire) {
-          retired = { code: retire.code, reason: retire.reason }
-          if (retire.code === CLOSE_LIMIT_EXCEEDED) {
-            this.lastError = `Relay limit exceeded (4029): ${retire.reason || 'too many clients'}`
-          } else if (retire.code === CLOSE_HOST_UNAVAILABLE) {
-            this.lastError = 'Remote host is unavailable (4008)'
-          } else if (retire.code === CLOSE_SERVICE_RESTART) {
-            this.lastError = 'Remote host went away; waiting for Orca reconnect (1012)'
-          }
-          teardown(retire.code, retire.reason)
+      const payload = isBinary ? toUint8Array(data)! : (data as string)
+      if (muxWs && muxWs.readyState === 1) {
+        muxWs.send(payload)
+      } else {
+        if (pendingLocalFrames.length > 256) {
+          teardown(1013, 'Local send queue overflow')
           return
         }
-        this.bytesDown += Buffer.byteLength(event.data, 'utf8')
-        if (!localConn.sendText(event.data)) {
-          teardown(1011, 'Failed forwarding text frame to local Orca')
-        }
-        return
-      }
-      const bytes = toUint8Array(event.data)
-      if (!bytes) return
-      this.bytesDown += bytes.byteLength
-      if (!localConn.sendBinary(bytes)) {
-        teardown(1011, 'Failed forwarding binary frame to local Orca')
+        pendingLocalFrames.push(payload)
       }
     })
 
@@ -675,21 +715,50 @@ export class RelayClientTunnel {
       teardown(code, reason)
     })
 
-    relayWs.addEventListener('close', (event) => {
-      const code = retired?.code ?? event.code
-      const reason = retired?.reason || event.reason || ''
-      if (code === CLOSE_LIMIT_EXCEEDED) {
-        this.lastError = `Relay rate/concurrency limit hit (4029)`
-      } else if (code === CLOSE_HOST_UNAVAILABLE) {
-        this.lastError = 'Remote host unavailable (4008)'
-      }
-      teardown(code, reason)
-    })
+    let tunnel: MuxConnection
+    try {
+      tunnel = await this.ensureTunnel(null)
+    } catch (err) {
+      teardown(1011, err instanceof Error ? err.message : 'Failed to connect relay tunnel')
+      return
+    }
+    if (closed) return
 
-    relayWs.addEventListener('error', () => {
-      this.lastError = `Relay socket error for ${this.options.name}`
-      teardown(1011, 'Relay socket error')
-    })
+    const reqPath = localConn.req.url || '/'
+    const stream = tunnel.openWebSocket(reqPath)
+    muxWs = stream
+    this.activeStreams.add(stream)
+    this.emitChange()
+
+    stream.onopen = () => {
+      if (closed) return
+      const queued = pendingLocalFrames.splice(0)
+      for (const frame of queued) {
+        stream.send(frame)
+      }
+    }
+
+    stream.onmessage = (data, isBinary) => {
+      if (closed) return
+      if (isBinary) {
+        if (!localConn.sendBinary(data as Uint8Array)) {
+          teardown(1011, 'Local Orca binary write failed')
+        }
+      } else {
+        if (!localConn.sendText(data as string)) {
+          teardown(1011, 'Local Orca text write failed')
+        }
+      }
+    }
+
+    stream.onerror = (err) => {
+      this.lastError = err.message
+      teardown(1011, err.message)
+    }
+
+    stream.onclose = (code, reason) => {
+      teardown(code, reason)
+    }
   }
 
   private emitChange(): void {

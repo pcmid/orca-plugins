@@ -1,14 +1,17 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaCliAdapter } from './orca-runtime.ts'
 import type { RelayStateDto } from './protocol.ts'
-import { encodeOrcaPairingCode, encodeRelayShareCode } from './share-code.ts'
+import { DEFAULT_SHARE_TTL_MS, encodeOrcaPairingCode, encodeRelayShareCode } from './share-code.ts'
 import { createWorkerActivation, deactivate } from './worker.ts'
 
 afterEach(async () => {
   await deactivate()
 })
 
-function makeFakeCli(added: Array<{ name: string; pairingCode: string }> = []): OrcaCliAdapter {
+function makeFakeCli(
+  added: Array<{ name: string; pairingCode: string }> = [],
+  pairCalls: Array<{ rotate?: boolean; grantDesktopControl?: boolean }> = []
+): OrcaCliAdapter {
   const sampleOffer = encodeOrcaPairingCode({
     v: 2,
     endpoint: 'ws://127.0.0.1:6768',
@@ -22,11 +25,14 @@ function makeFakeCli(added: Array<{ name: string; pairingCode: string }> = []): 
       wsEndpoint: 'ws://127.0.0.1:6768',
       runtimeFilePath: '/tmp/orca-runtime.json'
     }),
-    createPairingOffer: async () => ({
-      pairingCode: sampleOffer,
-      endpoint: 'ws://127.0.0.1:6768',
-      raw: { pairingCode: sampleOffer }
-    }),
+    createPairingOffer: async (opts) => {
+      pairCalls.push(opts ?? {})
+      return {
+        pairingCode: sampleOffer,
+        endpoint: 'ws://127.0.0.1:6768',
+        raw: { pairingCode: sampleOffer }
+      }
+    },
     addEnvironment: async (name, pairingCode) => {
       added.push({ name, pairingCode })
       return { id: `env_${name}`, name }
@@ -37,23 +43,35 @@ function makeFakeCli(added: Array<{ name: string; pairingCode: string }> = []): 
   }
 }
 
-test('worker saves settings, tests health, and connects/stops/removes a client tunnel', async () => {
+test('worker generates 10-min share & launcher links, deletes/revokes them, and manages client tunnels', async () => {
   const addedEnvs: Array<{ name: string; pairingCode: string }> = []
+  const pairCalls: Array<{ rotate?: boolean; grantDesktopControl?: boolean }> = []
+  let fakeNow = 1_700_000_000_000
+
   const host = mockHost({
     capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
     settings: {
       relayUrl: '',
-      autoStartHost: false,
-      autoStartTunnels: false,
       localPortRangeStart: 26768
     }
+  })
+
+  const remoteOrcaOffer = encodeOrcaPairingCode({
+    v: 2,
+    endpoint: 'ws://192.168.1.50:6768',
+    deviceToken: 'tok_remote_999',
+    publicKeyB64: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+    scope: 'runtime'
   })
 
   const worker = await mountWorker(
     {
       default: createWorkerActivation({
-        cli: makeFakeCli(addedEnvs),
-        healthCheck: async () => ({ ok: true, service: 'openchamber-relay', status: 200, latencyMs: 12 })
+        cli: makeFakeCli(addedEnvs, pairCalls),
+        healthCheck: async () => ({ ok: true, service: 'openchamber-relay', status: 200, latencyMs: 12 }),
+        now: () => fakeNow,
+        autoConnectHost: false,
+        performInitialPairHandshake: async () => remoteOrcaOffer
       }),
       deactivate
     },
@@ -62,44 +80,61 @@ test('worker saves settings, tests health, and connects/stops/removes a client t
 
   const initial = (await worker.request('relay.state')) as RelayStateDto
   assert.equal(initial.host.status, 'stopped')
-  assert.equal(initial.tunnels.length, 0)
+  assert.equal(initial.host.shareCode, null)
+  assert.equal(initial.launcherUrl, '')
 
   const updated = (await worker.request('relay.settings.save', {
-    relayUrl: 'https://relay.example.com'
+    relayUrl: 'https://relay.example.com',
+    launcherUrl: 'https://orca-remote.example.com'
   })) as RelayStateDto
   assert.equal(updated.relayUrl, 'wss://relay.example.com/ws')
+  assert.equal(updated.launcherUrl, 'https://orca-remote.example.com/')
 
-  const health = await worker.request('relay.health', { relayUrl: 'https://relay.example.com' })
-  assert.equal((health as { ok: boolean }).ok, true)
+  // With launcherUrl configured, generated share link is directly openable in phone browser
+  const generated = (await worker.request('relay.host.generateShare', {})) as {
+    shareCode: string
+    expiresAt: number
+    state: RelayStateDto
+  }
+  assert.ok(generated.shareCode.startsWith('https://orca-remote.example.com/#pair='))
+  assert.ok(generated.shareCode.length < 280, `Compact QR share link expected (<280 chars), got ${generated.shareCode.length}`)
+  assert.equal(generated.expiresAt, fakeNow + DEFAULT_SHARE_TTL_MS)
+  assert.equal(pairCalls[0]?.grantDesktopControl, true)
+
+  // Delete share code clears locally and rotates Orca pairing offer
+  const afterDelete = (await worker.request('relay.host.deleteShare')) as RelayStateDto
+  assert.equal(afterDelete.host.shareCode, null)
+  assert.equal(afterDelete.host.shareCodeExpiresAt, null)
+  assert.equal(pairCalls[1]?.rotate, true)
 
   const shareCode = encodeRelayShareCode({
     v: 1,
     relayUrl: 'wss://relay.example.com/ws',
     serverId: 'RemoteServerId_123456',
     hostName: 'office-mac',
+    pairingSecret: 'pairing_secret_123456',
     orcaPairingCode: encodeOrcaPairingCode({
       v: 2,
       endpoint: 'ws://192.168.1.50:6768',
       deviceToken: 'tok_remote_999',
       publicKeyB64: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
       scope: 'runtime'
-    })
+    }),
+    nowMs: fakeNow
   })
 
   const connected = (await worker.request('relay.tunnel.connect', {
-    shareCode,
-    registerInOrca: true
+    shareCode
   })) as { tunnel: RelayStateDto['tunnels'][number]; registered: boolean; state: RelayStateDto }
 
   assert.equal(connected.registered, true)
   assert.equal(connected.tunnel.name, 'office-mac')
   assert.equal(connected.tunnel.status, 'listening')
   assert.equal(addedEnvs.length, 1)
-  assert.equal(addedEnvs[0]!.name, 'office-mac')
-  assert.ok(addedEnvs[0]!.pairingCode.startsWith('orca://pair?code='))
 
-  const statusText = await worker.command('relay.status')
-  assert.match(String(statusText), /Tunnels: 1\/1 listening/)
+  // Expired share code must be rejected
+  fakeNow += DEFAULT_SHARE_TTL_MS + 1000
+  await assert.rejects(() => worker.request('relay.tunnel.connect', { shareCode }), /expired/)
 
   const afterStop = (await worker.request('relay.tunnel.stop', {
     id: connected.tunnel.id

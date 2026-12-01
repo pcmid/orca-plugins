@@ -1,58 +1,41 @@
 # Remote Relay (`remote-relay`)
 
-An [Orca](https://onorca.dev) plugin that connects one Orca desktop instance to another through an [OpenChamber](https://github.com/openchamber/openchamber-relay)-compatible private WebSocket relay — without opening ports, VPNs, or public IPs.
+An [Orca](https://onorca.dev) plugin that connects **desktop Orca ↔ desktop Orca** and **phone/browser ↔ desktop Orca** through a self-hosted [OpenChamber private relay](https://github.com/openchamber/openchamber-relay) — without opening ports, VPNs, or modifying the relay server.
 
-## How it works
+## Architecture
 
 ```text
-[Controlling Orca A]                                         [Remote Orca B]
-  │ Native Remote Orca Server                                   ▲ Local WS (127.0.0.1:6768)
-  │ (endpoint rewritten to ws://127.0.0.1:16768)                │ (from orca-runtime.json)
-  ▼                                                             │
-[Plugin A · Client (trusted-worker)]               [Plugin B · Host (trusted-worker)]
-  │ 1. Local RFC 6455 WS proxy on 127.0.0.1:16768               │ 1. Outbound WS: role=host-control
-  │ 2. On each Orca socket -> outbound role=client              │ 2. On connected -> outbound role=host-data
-  │ 3. Forwards Orca's E2EE frames verbatim                     │ 3. Bridges host-data <-> local Orca WS
-  └───────────────────►  OpenChamber Private Relay  ◄───────────┘
-                           (wss://your-relay/ws)
+[Controlling Orca / Phone Browser]
+  ├─ Desktop Orca: localhost RFC 6455 WS proxy -> single E2EE mux tunnel
+  └─ Phone Browser: static launcher/ (Service Worker + WS shim) -> single E2EE mux tunnel
+                                  │
+                     OpenChamber Private Relay (unmodified)
+                            (wss://your-relay/ws)
+                                  │
+                     [Host Orca: remote-relay worker]
+                       ├── HTTP -> local Orca Web (web-index.html + ./assets/*)
+                       └── WS   -> local Orca runtime (ws://127.0.0.1:6768)
 ```
 
-- **Protocol-compatible with `openchamber/openchamber-relay` (Layer 1)**: ECDSA P-256 self-certifying `serverId`, signed `host-control` / `host-data` handshakes, client buffering, and Cloudflare `relay-retire` frame handling.
-- **Native Orca UX**: Rewrites only the `endpoint` field inside Orca's native `orca://pair?code=...` offer to the local loopback proxy and registers it via `orca environment add`, so remote repos, worktrees, terminals, chats, files, and port forwarding appear natively in Orca's sidebar.
-- **End-to-end encrypted**: Orca performs its own E2EE handshake and authentication on top of the forwarded WebSocket frames; the relay never sees plaintext.
-- **Zero runtime dependencies**: Pure TypeScript running directly on Orca's Node.js plugin worker (`node:http`, `node:crypto`, WebCrypto, and native `WebSocket`).
+- **Layer 1 (OpenChamber Relay v1)**: Standard `host-control`, `host-data`, `client` sockets + Cloudflare `relay-retire` handling.
+- **Layer 2 (End-to-End Encryption)**: Ephemeral ECDH P-256 + ECDSA P-256 host `serverId` & device authentication + HKDF-SHA256 + directional AES-256-GCM with monotonic frame counters. The relay only sees ciphertext.
+- **Layer 3 (Single-Connection Multiplexing)**: All HTTP requests and WebSocket sessions share one relay connection per paired device (avoiding OpenChamber relay's 16-client / 60-connects-per-min ceiling).
+- **10-minute expiring share links**: Share codes expire after 10 minutes and can be deleted/revoked anytime (rotating the unused Orca pairing offer).
 
-## Deploy a private relay
+## Phone / Browser Launcher (`launcher/`)
 
-Self-hosting [`openchamber/openchamber-relay`](https://github.com/openchamber/openchamber-relay) takes ~2 minutes on Cloudflare Workers (free tier) or Docker:
+Deploy the static `plugins/remote-relay/launcher/` directory once to any HTTPS static host (Cloudflare Pages, GitHub Pages, or a Caddy `file_server`):
 
-```sh
-# Cloudflare Workers
-git clone https://github.com/openchamber/openchamber-relay.git
-cd openchamber-relay && npm install && npx wrangler deploy
-# -> wss://openchamber-relay.<account>.workers.dev/ws
-
-# Or Docker (put Caddy/nginx TLS in front)
-docker run -d -p 8788:8788 ghcr.io/openchamber/openchamber-relay:latest
-```
-
-## Usage
-
-1. **On the remote (host) Orca**:
-   - Open the **Remote Relay** sidebar panel → **Share this Orca** tab.
-   - Enter your relay WebSocket URL (e.g. `wss://relay.example.com/ws`), click **Save URL** and **Test /health**.
-   - Click **Generate Share Code** (starts the host bridge automatically and calls `orca pair --json`).
-   - Copy the generated `orca-relay://connect?code=...` share code.
-2. **On the controlling (client) Orca**:
-   - Open **Remote Relay** → **Connect** tab.
-   - Paste the share code and click **Connect via Relay**.
-   - The plugin starts a persistent localhost WebSocket proxy (kept warm via the status bar item) and registers the remote server in Orca automatically.
+1. Deploy `launcher/` (e.g. `https://orca-remote.example.com/`). Keep this origin dedicated to the launcher because paired device keys are stored in `localStorage`.
+2. In Orca's **Remote Relay → Share this Orca**, set **Relay WebSocket URL** and **Web launcher URL**, then click **Save**.
+3. Click **Generate Share Code** to get a 10-minute link (`https://orca-remote.example.com/#pair=...`).
+4. Open that link on your phone (or paste it into another Orca's **Connect** tab). The launcher pairs over E2EE, streams Orca Web directly from your desktop via Service Worker, and tunnels WebSockets over the same OpenChamber relay connection.
 
 ## Development & Verification
 
 ```sh
-orca plugin validate . --json
-orca plugin test . --json
-orca plugin check . --json
-orca plugin dev watch . --check --json
+orca plugin validate plugins/remote-relay --json
+orca plugin test plugins/remote-relay --json
+orca plugin check plugins/remote-relay --json
+orca plugin dev load plugins/remote-relay --json
 ```

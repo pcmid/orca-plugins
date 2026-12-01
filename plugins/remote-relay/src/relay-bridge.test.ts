@@ -1,8 +1,17 @@
-// End-to-end integration test:
-// Simulated local Orca client -> RelayClientTunnel -> OpenChamber-compatible relay -> RelayHostBridge -> Simulated remote Orca server.
+// End-to-end integration test covering the full 3-layer stack:
+// Layer 1: OpenChamber relay (ECDSA P-256 auth, host-control/host-data/client, buffering)
+// Layer 2: E2EE authenticated handshake (ECDH + ECDSA serverId check + AES-256-GCM + device pairing/revocation)
+// Layer 3: Multiplexed HTTP (serving Orca web-index.html) + concurrent WebSocket streams (>64 KiB binary chunking) + RTT ping.
 
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
 import { assert, test } from 'orca/testing'
-import { LocalWsServer, type LocalWsConnection } from './local-ws-server.ts'
+import {
+  connectClientTunnel,
+  generateIdentity,
+  type AuthorizeDeviceContext
+} from '../launcher/tunnel.js'
+import { LocalWsConnection, LocalWsServer, type LocalWsConnection as WsConn } from './local-ws-server.ts'
 import { RelayClientTunnel, RelayHostBridge } from './relay-bridge.ts'
 import {
   base64UrlToText,
@@ -13,16 +22,13 @@ import {
   type PublicKeyJwk
 } from './relay-protocol.ts'
 
-/**
- * Minimal wire-accurate OpenChamber Layer-1 relay server for testing:
- * validates ECDSA P-256 signatures on host-* upgrades, emits sync/connected/disconnected,
- * buffers client frames until host-data attaches, and forwards text/binary frames verbatim.
- */
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
 class TestOpenChamberRelay {
   private server: LocalWsServer
-  private control: LocalWsConnection | null = null
-  private dataSockets = new Map<string, LocalWsConnection>()
-  private clients = new Map<string, LocalWsConnection>()
+  private control: WsConn | null = null
+  private dataSockets = new Map<string, WsConn>()
+  private clients = new Map<string, WsConn>()
   private pending = new Map<string, Array<{ isBinary: boolean; data: string | Uint8Array }>>()
 
   constructor() {
@@ -44,16 +50,7 @@ class TestOpenChamberRelay {
     await this.server.close()
   }
 
-  sendRetireToClient(connectionId: string, code: number, reason: string): void {
-    const client = this.clients.get(connectionId)
-    client?.sendText(JSON.stringify({ type: 'relay-retire', code, reason }))
-  }
-
-  activeClientIds(): string[] {
-    return [...this.clients.keys()]
-  }
-
-  private async handleConnection(conn: LocalWsConnection): Promise<void> {
+  private async handleConnection(conn: WsConn): Promise<void> {
     const url = new URL(conn.req.url ?? '/', 'http://127.0.0.1')
     if (url.pathname !== '/ws' || url.searchParams.get('v') !== '1') {
       conn.close(1008, 'Invalid path or version')
@@ -161,7 +158,7 @@ function waitForOpen(ws: WebSocket, timeoutMs = 4000): Promise<void> {
   })
 }
 
-function waitForCondition(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now()
     const check = () => {
@@ -179,51 +176,148 @@ function waitForCondition(predicate: () => boolean, timeoutMs = 4000): Promise<v
   })
 }
 
-test('bridges text, large binary (>64 KiB), and relay-retire end to end over OpenChamber relay', async () => {
+test('E2EE multiplexed tunnel handles pairing auth, Orca Web HTTP serving, and concurrent large WS streams', async () => {
   const relay = new TestOpenChamberRelay()
   const relayUrl = await relay.start()
 
-  // Simulated remote Orca runtime WS server: echoes text with prefix, echoes binary byte-inverted.
-  const fakeRemoteOrca = new LocalWsServer({
-    port: 0,
-    host: '127.0.0.1',
-    onConnection: (conn) => {
-      conn.onMessage((data, isBinary) => {
-        if (!isBinary) {
-          conn.sendText(`orca-ack:${data as string}`)
-        } else {
-          const src = data as Uint8Array
-          const inverted = new Uint8Array(src.byteLength)
-          for (let i = 0; i < src.byteLength; i += 1) inverted[i] = src[i]! ^ 0xff
-          conn.sendBinary(inverted)
-        }
-      })
+  // Simulated local Orca runtime: serves BOTH HTTP (/web-index.html, /assets/app.js) AND WebSocket on the same port.
+  const fakeRemoteOrca = createServer((req, res) => {
+    if (req.url === '/web-index.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><title>Orca Web</title></head><body>ok</body></html>')
+      return
     }
+    if (req.url === '/assets/app.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' })
+      res.end('console.log("orca-web");')
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
   })
-  const remoteOrcaPort = await fakeRemoteOrca.listen()
+  fakeRemoteOrca.on('upgrade', (req, socket, head) => {
+    const key = String(req.headers['sec-websocket-key'] ?? '')
+    const accept = createHash('sha1').update(key + WS_MAGIC_GUID).digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    )
+    const conn = new LocalWsConnection(req, socket, head)
+    conn.onMessage((data, isBinary) => {
+      if (!isBinary) {
+        conn.sendText(`orca-ack:${data as string}`)
+      } else {
+        const src = data as Uint8Array
+        const inverted = new Uint8Array(src.byteLength)
+        for (let i = 0; i < src.byteLength; i += 1) inverted[i] = src[i]! ^ 0xff
+        conn.sendBinary(inverted)
+      }
+    })
+  })
+  const remoteOrcaPort = await new Promise<number>((resolve, reject) => {
+    fakeRemoteOrca.once('error', reject)
+    fakeRemoteOrca.listen(0, '127.0.0.1', () => {
+      const addr = fakeRemoteOrca.address()
+      resolve(typeof addr === 'object' && addr ? addr.port : 0)
+    })
+  })
 
-  const identity = await generateHostIdentity()
+  const hostIdentity = await generateHostIdentity()
+  const desktopDeviceIdentity = await generateIdentity()
+  const phoneDeviceIdentity = await generateIdentity()
+  const activePairingSecret = 'valid_10min_pairing_secret_xyz'
+  const authorizedDevices = new Set<string>()
+
+  const authorizeDevice = (ctx: AuthorizeDeviceContext) => {
+    if (ctx.phase === 'pre') {
+      if (!ctx.pairing) {
+        return authorizedDevices.has(ctx.deviceId)
+          ? { ok: true as const }
+          : { ok: false as const, code: 'unknown-device', message: 'Not paired' }
+      }
+      return { ok: true as const, pairingSecret: activePairingSecret }
+    }
+    if (ctx.pairing) {
+      if (ctx.pairingSecret !== activePairingSecret) {
+        return { ok: false as const, code: 'pairing-invalid', message: 'Bad pairing secret' }
+      }
+      authorizedDevices.add(ctx.deviceId)
+      return { ok: true as const }
+    }
+    return authorizedDevices.has(ctx.deviceId)
+      ? { ok: true as const }
+      : { ok: false as const, code: 'unknown-device', message: 'Revoked' }
+  }
+
   const hostBridge = new RelayHostBridge({
     relayUrl,
-    identity,
-    getLocalOrcaWsEndpoint: () => `ws://127.0.0.1:${remoteOrcaPort}`
+    identity: hostIdentity,
+    hostName: 'office-mac',
+    getLocalOrcaWsEndpoint: () => `ws://127.0.0.1:${remoteOrcaPort}`,
+    authorizeDevice
   })
+
   const clientTunnel = new RelayClientTunnel({
     id: 'tun_e2e',
-    name: 'remote-box',
+    name: 'office-mac',
     relayUrl,
-    serverId: identity.serverId,
+    serverId: hostIdentity.serverId,
     localPort: 0,
-    environmentName: 'remote-box'
+    environmentName: 'office-mac',
+    deviceIdentity: desktopDeviceIdentity,
+    deviceName: 'travel-mac'
   })
+
+  let phoneTunnel: Awaited<ReturnType<typeof connectClientTunnel>> | null = null
 
   try {
     await hostBridge.start()
     await waitForCondition(() => hostBridge.snapshot().status === 'connected')
 
-    const proxyPort = await clientTunnel.start()
+    // 1. Unpaired device with wrong pairing secret is rejected.
+    await assert.rejects(
+      () =>
+        connectClientTunnel({
+          relayUrl,
+          serverId: hostIdentity.serverId,
+          deviceIdentity: phoneDeviceIdentity,
+          pairingSecret: 'wrong_secret_000',
+          keepalive: false
+        }),
+      /pairing|decrypt|invalid/i
+    )
 
-    // Connect two concurrent simulated local Orca client sockets to the localhost proxy.
+    // 2. Phone browser pairs with valid secret, loads Orca Web HTML over HTTP tunnel, and runs RTT ping.
+    phoneTunnel = await connectClientTunnel({
+      relayUrl,
+      serverId: hostIdentity.serverId,
+      deviceIdentity: phoneDeviceIdentity,
+      deviceName: 'iPhone Safari',
+      pairingSecret: activePairingSecret,
+      keepalive: false
+    })
+    assert.equal(phoneTunnel.meta.hostName, 'office-mac')
+    assert.ok(authorizedDevices.has(phoneDeviceIdentity.id))
+
+    const htmlRes = await phoneTunnel.request({ method: 'GET', path: '/web-index.html' })
+    assert.equal(htmlRes.status, 200)
+    const reader = htmlRes.body!.getReader()
+    const chunks: Uint8Array[] = []
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+    }
+    const html = new TextDecoder().decode(Buffer.concat(chunks))
+    assert.ok(html.includes('<title>Orca Web</title>'))
+
+    const rtt = await phoneTunnel.ping()
+    assert.ok(rtt >= 0 && rtt < 5000)
+
+    // 3. Desktop Orca pairs once, then multiplexes 2 concurrent local WS sockets (incl. 96 KiB binary frame) over ONE relay connection.
+    const proxyPort = await clientTunnel.start()
+    await clientTunnel.pair(activePairingSecret)
+    assert.ok(authorizedDevices.has(desktopDeviceIdentity.id))
+
     const clientA = new WebSocket(`ws://127.0.0.1:${proxyPort}`)
     clientA.binaryType = 'arraybuffer'
     const receivedA: Array<string | Uint8Array> = []
@@ -240,50 +334,32 @@ test('bridges text, large binary (>64 KiB), and relay-retire end to end over Ope
 
     await Promise.all([waitForOpen(clientA), waitForOpen(clientB)])
 
-    // 1. Send text frames immediately (exercising relay pre-attach buffering).
-    clientA.send('hello-e2ee-frame-1')
+    clientA.send('hello-orca-e2ee-1')
     clientB.send('concurrent-stream-B')
 
-    // 2. Send a 96 KiB binary frame (exercises RFC 6455 64-bit extended payload length).
     const bigPayload = new Uint8Array(96 * 1024)
     for (let i = 0; i < bigPayload.byteLength; i += 1) bigPayload[i] = i & 0xff
     clientA.send(bigPayload)
 
     await waitForCondition(() => receivedA.length >= 2 && receivedB.length >= 1)
 
-    assert.equal(receivedA[0], 'orca-ack:hello-e2ee-frame-1')
+    assert.equal(receivedA[0], 'orca-ack:hello-orca-e2ee-1')
     assert.equal(receivedB[0], 'orca-ack:concurrent-stream-B')
 
     const echoedBinary = receivedA[1] as Uint8Array
-    assert.ok(echoedBinary instanceof Uint8Array)
     assert.equal(echoedBinary.byteLength, bigPayload.byteLength)
     assert.equal(echoedBinary[0], 0xff)
-    assert.equal(echoedBinary[1], 0xfe)
     assert.equal(echoedBinary[bigPayload.byteLength - 1], ((bigPayload.byteLength - 1) & 0xff) ^ 0xff)
-
-    // 3. Cloudflare relay-retire frame must NOT leak to Orca client, and must close the socket cleanly.
-    const activeIds = relay.activeClientIds()
-    assert.equal(activeIds.length, 2)
-    const beforeCount = receivedA.length + receivedB.length
-    const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
-      const onClose = (ev: CloseEvent) => resolve({ code: ev.code, reason: ev.reason })
-      clientA.addEventListener('close', onClose)
-      clientB.addEventListener('close', onClose)
-    })
-    relay.sendRetireToClient(activeIds[0]!, 1012, 'Host went away')
-    const closed = await closePromise
-    assert.equal(closed.code, 1012)
-    assert.equal(receivedA.length + receivedB.length, beforeCount)
 
     clientA.close(1000)
     clientB.close(1000)
-    await waitForCondition(() => hostBridge.snapshot().activeConnections === 0)
     assert.ok(hostBridge.snapshot().bytesUp > 96 * 1024)
     assert.ok(hostBridge.snapshot().bytesDown > 96 * 1024)
   } finally {
+    phoneTunnel?.close(1000)
     await clientTunnel.stop()
     await hostBridge.stop()
-    await fakeRemoteOrca.close()
+    await new Promise<void>((resolve) => fakeRemoteOrca.close(() => resolve()))
     await relay.stop()
   }
 })

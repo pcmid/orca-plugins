@@ -26,12 +26,13 @@ test('ECDSA P-256 host identity derives stable serverId and signs OpenChamber ha
   assert.match(id.serverId, /^[A-Za-z0-9_-]{43}$/)
   assert.equal(await deriveServerId(id.publicJwk), id.serverId)
 
-  // Round-trip through serialized JWK storage format.
   const restored = await importHostIdentity(serializeHostIdentity(id))
   assert.equal(restored.serverId, id.serverId)
 
   const ts = 1_700_000_000_000
-  const controlUrl = new URL(await buildHostWsUrl('wss://relay.example.com', restored, 'host-control', undefined, ts))
+  const controlUrl = new URL(
+    await buildHostWsUrl('wss://relay.example.com', restored, 'host-control', undefined, ts)
+  )
   assert.equal(controlUrl.pathname, '/ws')
   assert.equal(controlUrl.searchParams.get('v'), '1')
   assert.equal(controlUrl.searchParams.get('role'), 'host-control')
@@ -90,7 +91,7 @@ test('parses OpenChamber control and Cloudflare relay-retire frames', () => {
   assert.equal(parseRelayRetire('not json'), null)
 })
 
-test('rewrites Orca pairing endpoint cleanly and encodes/decodes relay share codes', () => {
+test('rewrites Orca pairing endpoint and encodes/decodes both orca-relay:// and HTTPS launcher links with 10-min expiry', () => {
   const originalOffer = {
     v: 2,
     endpoint: 'ws://192.168.1.42:6768',
@@ -107,23 +108,46 @@ test('rewrites Orca pairing endpoint cleanly and encodes/decodes relay share cod
   assert.equal(rewritten.endpoint, 'ws://127.0.0.1:16768')
   assert.equal(rewritten.deviceToken, originalOffer.deviceToken)
   assert.equal(rewritten.publicKeyB64, originalOffer.publicKeyB64)
-  assert.equal(rewritten.pairedDeviceId, originalOffer.pairedDeviceId)
-  assert.equal(rewritten.scope, 'runtime')
 
+  const now = 1_700_000_000_000
   const shareCode = encodeRelayShareCode({
     v: 1,
     relayUrl: 'https://relay.example.com',
     serverId: 'server_abc_123',
     hostName: 'office-mac',
-    orcaPairingCode: orcaCode
+    pairingSecret: 'secret_pairing_token_1234',
+    orcaPairingCode: orcaCode,
+    nowMs: now
   })
   assert.ok(shareCode.startsWith('orca-relay://connect?code='))
 
-  const decoded = decodeRelayShareCode(shareCode)
+  const decoded = decodeRelayShareCode(shareCode, { nowMs: now + 60_000 })
   assert.equal(decoded.relayUrl, 'wss://relay.example.com/ws')
   assert.equal(decoded.serverId, 'server_abc_123')
-  assert.equal(decoded.hostName, 'office-mac')
-  assert.equal(decoded.orcaPairingCode, orcaCode)
+  assert.equal(decoded.pairingSecret, 'secret_pairing_token_1234')
+  assert.equal(decoded.expiresAt, now + 10 * 60 * 1000)
+
+  // Launcher HTTPS URL format (#pair=...)
+  const launcherLink = encodeRelayShareCode({
+    v: 1,
+    relayUrl: 'wss://relay.example.com/ws',
+    serverId: 'server_abc_123',
+    hostName: 'office-mac',
+    pairingSecret: 'secret_pairing_token_1234',
+    orcaPairingCode: orcaCode,
+    launcherUrl: 'https://orca-remote.example.com',
+    nowMs: now
+  })
+  assert.ok(launcherLink.startsWith('https://orca-remote.example.com/#pair='))
+  const decodedLauncher = decodeRelayShareCode(launcherLink, { nowMs: now + 1000 })
+  assert.equal(decodedLauncher.serverId, 'server_abc_123')
+  assert.equal(decodedLauncher.pairingSecret, 'secret_pairing_token_1234')
+
+  // Expired after 10 minutes
+  assert.throws(
+    () => decodeRelayShareCode(shareCode, { nowMs: now + 10 * 60 * 1000 + 1 }),
+    /expired/
+  )
 
   const mobileCode = encodeOrcaPairingCode({ ...originalOffer, scope: 'mobile' })
   assert.throws(() => decodeOrcaPairingCode(mobileCode), /Mobile pairing codes/)

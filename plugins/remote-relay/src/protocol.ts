@@ -1,5 +1,12 @@
 // Shared panel <-> worker RPC and event contract for Remote Relay.
 
+export type PairedDeviceDto = {
+  deviceId: string
+  name: string
+  pairedAt: number
+  lastSeenAt: number
+}
+
 export type HostStatusDto = {
   status: 'stopped' | 'connecting' | 'connected' | 'reconnecting' | 'error'
   relayUrl: string
@@ -9,10 +16,15 @@ export type HostStatusDto = {
   totalConnections: number
   bytesUp: number
   bytesDown: number
+  /** Live throughput over the last second, bytes per second. */
+  rateUp: number
+  rateDown: number
   connectedAt: number | null
   lastError: string | null
   shareCode: string | null
   shareCodeCreatedAt: number | null
+  shareCodeExpiresAt: number | null
+  pairedDevices: PairedDeviceDto[]
 }
 
 export type TunnelStatusDto = {
@@ -23,7 +35,6 @@ export type TunnelStatusDto = {
   localPort: number
   localEndpoint: string
   environmentName: string
-  autoStart: boolean
   status: 'stopped' | 'listening' | 'error'
   activeConnections: number
   totalConnections: number
@@ -35,8 +46,7 @@ export type TunnelStatusDto = {
 
 export type RelayStateDto = {
   relayUrl: string
-  autoStartHost: boolean
-  autoStartTunnels: boolean
+  launcherUrl: string
   localPortRangeStart: number
   host: HostStatusDto
   tunnels: TunnelStatusDto[]
@@ -57,8 +67,7 @@ declare module 'orca' {
     'relay.settings.save': {
       input: {
         relayUrl?: string
-        autoStartHost?: boolean
-        autoStartTunnels?: boolean
+        launcherUrl?: string
         localPortRangeStart?: number
       }
       output: RelayStateDto
@@ -67,18 +76,23 @@ declare module 'orca' {
       input: { relayUrl: string }
       output: HealthCheckResultDto
     }
-    'relay.host.start': {
-      input: { relayUrl?: string }
+    'relay.clipboard.copy': {
+      input: { text: string }
+      output: { ok: boolean }
+    }
+    'relay.host.generateShare': {
+      input: { relayUrl?: string; launcherUrl?: string; ttlMs?: number }
+      output: { shareCode: string; expiresAt: number; state: RelayStateDto }
+    }
+    'relay.host.deleteShare': {
       output: RelayStateDto
     }
-    'relay.host.stop': { output: RelayStateDto }
-    'relay.host.generateShare': {
-      input: { rotate?: boolean; grantDesktopControl?: boolean; relayUrl?: string }
-      output: { shareCode: string; state: RelayStateDto }
+    'relay.host.removeDevice': {
+      input: { deviceId: string }
+      output: RelayStateDto
     }
-    'relay.host.resetIdentity': { output: RelayStateDto }
     'relay.tunnel.connect': {
-      input: { shareCode: string; name?: string; registerInOrca?: boolean }
+      input: { shareCode: string; name?: string }
       output: { tunnel: TunnelStatusDto; registered: boolean; state: RelayStateDto }
     }
     'relay.tunnel.start': {
